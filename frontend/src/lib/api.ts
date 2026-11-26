@@ -20,6 +20,17 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}) {
   const data = await response.json().catch(() => null);
 
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      typeof window !== 'undefined' &&
+      !endpoint.startsWith('/auth/login')
+    ) {
+      localStorage.removeItem('axioma_token');
+      localStorage.removeItem('axioma_usuario');
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login';
+      }
+    }
     const errorMsg = data?.message || 'Error en la petición al servidor';
     const err: any = new Error(Array.isArray(errorMsg) ? errorMsg.join(', ') : errorMsg);
     err.status = response.status;

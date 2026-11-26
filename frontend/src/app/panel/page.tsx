@@ -5,18 +5,21 @@ import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import {
   Users, UserCheck, Video, List, CalendarDays, ChevronLeft, ChevronRight, Calendar, PackageCheck, Plus, LogOut,
-  BrainCircuit, RefreshCw, X, Search, CalendarClock, Clock, Printer, CreditCard, Banknote
+  BrainCircuit, RefreshCw, X, Search, CalendarClock, Clock, Printer, CreditCard, Banknote, ShieldCheck
 } from 'lucide-react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { apiFetch } from '@/lib/api';
 import { LogoAxioma } from '@/components/logo-axioma';
+import { ModalConfirmacionAxioma } from '@/components/modal-confirmacion';
+import { imprimirFichaSoapA4 } from '@/lib/reporte-soap';
 import {
   btnPrimary, btnSecondary, btnIcono, tamMd, focoClaro,
   card, label, input, modalOverlay, modalWrap, modalCard,
   thClase, tdClase, pastilla, claseEstadoCita, claseRiesgo, fechaCorta, horaCorta, fechaYmdLocal, horaHmLocal,
+  generarHorariosPorPsicologo,
 } from '@/lib/ui';
 
-type Tab = 'agenda' | 'psicologos' | 'pacientes' | 'paquetes';
+type Tab = 'agenda' | 'psicologos' | 'pacientes' | 'paquetes' | 'auditoria';
 
 const fondosPaquete = [
   'bg-heather border-white/60',
@@ -71,6 +74,15 @@ export default function PanelStaff() {
   const [ingresosMes, setIngresosMes] = useState<number>(0);
   const [conteoPagosMes, setConteoPagosMes] = useState<number>(0);
   const [resumenMl, setResumenMl] = useState<any>(null);
+  const [logsAuditoria, setLogsAuditoria] = useState<any[]>([]);
+  const [cargandoAuditoria, setCargandoAuditoria] = useState(false);
+  const [filtrosAuditoria, setFiltrosAuditoria] = useState({
+    fechaDesde: '',
+    fechaHasta: '',
+    accion: '',
+    usuarioId: '',
+    entidadAfectada: '',
+  });
   const [cargando, setCargando] = useState(true);
 
   // Filtros
@@ -86,6 +98,22 @@ export default function PanelStaff() {
   const [citaSeleccionadaParaNota, setCitaSeleccionadaParaNota] = useState<any>(null);
 
   const [mostrarModalPsicologo, setMostrarModalPsicologo] = useState(false);
+  const [mostrarModalEditarPsicologo, setMostrarModalEditarPsicologo] = useState(false);
+  const [psicologoSeleccionadoParaEditar, setPsicologoSeleccionadoParaEditar] = useState<any>(null);
+  const [formEditarPsicologo, setFormEditarPsicologo] = useState({
+    nombres: '',
+    apellidos: '',
+    telefono: '',
+    numeroColegiatura: '',
+    especialidad: 'Psicoterapia Cognitivo-Conductual',
+    tarifaPorSesion: 80,
+    biografia: '',
+    diasAtencion: ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO'],
+    horaInicioLV: '09:00',
+    horaFinLV: '18:00',
+    horaInicioSabado: '09:00',
+    horaFinSabado: '13:00',
+  });
   const [mostrarModalNuevoPaciente, setMostrarModalNuevoPaciente] = useState(false);
   const [mostrarModalEditarPaciente, setMostrarModalEditarPaciente] = useState(false);
   const [pacienteSeleccionadoParaEditar, setPacienteSeleccionadoParaEditar] = useState<any>(null);
@@ -96,6 +124,8 @@ export default function PanelStaff() {
   const [mostrarModalPago, setMostrarModalPago] = useState(false);
   const [paqueteSeleccionadoParaPago, setPaqueteSeleccionadoParaPago] = useState<any>(null);
   const [pacienteSeleccionadoParaPago, setPacienteSeleccionadoParaPago] = useState<any>(null);
+  const [mostrarModalPagoCita, setMostrarModalPagoCita] = useState(false);
+  const [citaSeleccionadaParaPago, setCitaSeleccionadaParaPago] = useState<any>(null);
   const [guardandoPago, setGuardandoPago] = useState(false);
   const [procesando, setProcesando] = useState(false);
   const [formPago, setFormPago] = useState({
@@ -105,6 +135,10 @@ export default function PanelStaff() {
   });
 
   const [mostrarModalCrearPaquete, setMostrarModalCrearPaquete] = useState(false);
+  const [modalConfirmacion, setModalConfirmacion] = useState<{
+    tipo: 'ASISTENCIA' | 'REVERTIR';
+    cita: any;
+  } | null>(null);
 
   const hoyStr = new Date().toISOString().split('T')[0];
 
@@ -141,9 +175,47 @@ export default function PanelStaff() {
   };
   const [mostrarModalDetalle, setMostrarModalDetalle] = useState(false);
   const [citaSeleccionadaParaDetalle, setCitaSeleccionadaParaDetalle] = useState<any>(null);
+  const [enlaceVideoDetalle, setEnlaceVideoDetalle] = useState('');
+  const [guardandoEnlaceVideo, setGuardandoEnlaceVideo] = useState(false);
   const abrirDetalleCita = (cita: any) => {
     setCitaSeleccionadaParaDetalle(cita);
+    setEnlaceVideoDetalle(cita.enlaceVideo || '');
     setMostrarModalDetalle(true);
+  };
+
+  const handleGuardarEnlaceVideoDetalle = async () => {
+    if (!citaSeleccionadaParaDetalle || guardandoEnlaceVideo) return;
+    setGuardandoEnlaceVideo(true);
+    try {
+      const actualizada = await apiFetch(`/citas/${citaSeleccionadaParaDetalle.id}/enlace-video`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          enlaceVideo: enlaceVideoDetalle.trim() || null,
+        }),
+      });
+      setCitaSeleccionadaParaDetalle((prev: any) =>
+        prev ? { ...prev, enlaceVideo: actualizada.enlaceVideo, modalidad: actualizada.modalidad } : prev,
+      );
+      setCitas((prev) =>
+        prev.map((c) =>
+          c.id === citaSeleccionadaParaDetalle.id
+            ? { ...c, enlaceVideo: actualizada.enlaceVideo, modalidad: actualizada.modalidad }
+            : c,
+        ),
+      );
+      setTodasLasCitas((prev) =>
+        prev.map((c) =>
+          c.id === citaSeleccionadaParaDetalle.id
+            ? { ...c, enlaceVideo: actualizada.enlaceVideo, modalidad: actualizada.modalidad }
+            : c,
+        ),
+      );
+      toast.success('Enlace de Google Meet actualizado exitosamente.');
+    } catch (err: any) {
+      toast.error(err.message || 'Error al actualizar enlace de Google Meet');
+    } finally {
+      setGuardandoEnlaceVideo(false);
+    }
   };
 
   // Formularios
@@ -155,6 +227,7 @@ export default function PanelStaff() {
     horarioIndex: '0',
     motivoConsulta: '',
     modalidad: 'PRESENCIAL' as 'PRESENCIAL' | 'VIRTUAL',
+    enlaceVideo: '',
   });
 
   const [formReprogramar, setFormReprogramar] = useState({
@@ -244,6 +317,42 @@ export default function PanelStaff() {
     cargarDatos();
   }, []);
 
+  // Cierre accesible de modales con tecla Escape
+  useEffect(() => {
+    const alPresionarEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || procesando || guardandoPago) return;
+      if (mostrarModalDetalle) setMostrarModalDetalle(false);
+      else if (mostrarModalCita) setMostrarModalCita(false);
+      else if (mostrarModalReprogramar) setMostrarModalReprogramar(false);
+      else if (mostrarModalEvolucion) setMostrarModalEvolucion(false);
+      else if (mostrarModalPsicologo) setMostrarModalPsicologo(false);
+      else if (mostrarModalEditarPsicologo) setMostrarModalEditarPsicologo(false);
+      else if (mostrarModalNuevoPaciente) setMostrarModalNuevoPaciente(false);
+      else if (mostrarModalEditarPaciente) setMostrarModalEditarPaciente(false);
+      else if (mostrarModalAsignarPaquete) setMostrarModalAsignarPaquete(false);
+      else if (mostrarModalCrearPaquete) setMostrarModalCrearPaquete(false);
+      else if (mostrarModalPago) setMostrarModalPago(false);
+      else if (mostrarModalPagoCita) setMostrarModalPagoCita(false);
+    };
+    document.addEventListener('keydown', alPresionarEscape);
+    return () => document.removeEventListener('keydown', alPresionarEscape);
+  }, [
+    procesando,
+    guardandoPago,
+    mostrarModalDetalle,
+    mostrarModalCita,
+    mostrarModalReprogramar,
+    mostrarModalEvolucion,
+    mostrarModalPsicologo,
+    mostrarModalEditarPsicologo,
+    mostrarModalNuevoPaciente,
+    mostrarModalEditarPaciente,
+    mostrarModalAsignarPaquete,
+    mostrarModalCrearPaquete,
+    mostrarModalPago,
+    mostrarModalPagoCita,
+  ]);
+
   const cargarDatos = async (fechaFiltro = filtroFechaCitas) => {
     setCargando(true);
     try {
@@ -266,11 +375,15 @@ export default function PanelStaff() {
       const usuarioLocal = usuario || (typeof window !== 'undefined' && localStorage.getItem('axioma_usuario') ? JSON.parse(localStorage.getItem('axioma_usuario')!) : null);
       if (usuarioLocal?.rol === 'ADMINISTRADOR') {
         try {
-          const dataPagos = await apiFetch('/pagos');
+          const [dataPagos, dataLogs] = await Promise.all([
+            apiFetch('/pagos'),
+            apiFetch('/citas/auditoria').catch(() => []),
+          ]);
           setIngresosMes(Number(dataPagos?.totalMes || 0));
           setConteoPagosMes(Number(dataPagos?.conteo || 0));
+          setLogsAuditoria(Array.isArray(dataLogs) ? dataLogs : []);
         } catch (e) {
-          console.warn('Error al cargar pagos del mes:', e);
+          console.warn('Error al cargar pagos o auditoría del mes:', e);
         }
       }
     } catch (err) {
@@ -278,6 +391,35 @@ export default function PanelStaff() {
     } finally {
       setCargando(false);
     }
+  };
+
+  const cargarLogsAuditoria = async (filtros = filtrosAuditoria) => {
+    setCargandoAuditoria(true);
+    try {
+      const params = new URLSearchParams();
+      if (filtros.fechaDesde) params.set('fechaDesde', filtros.fechaDesde);
+      if (filtros.fechaHasta) params.set('fechaHasta', filtros.fechaHasta);
+      if (filtros.accion) params.set('accion', filtros.accion);
+      if (filtros.usuarioId) params.set('usuarioId', filtros.usuarioId);
+      if (filtros.entidadAfectada) params.set('entidadAfectada', filtros.entidadAfectada);
+      const qs = params.toString();
+      const data = await apiFetch(qs ? `/citas/auditoria?${qs}` : '/citas/auditoria');
+      setLogsAuditoria(Array.isArray(data) ? data : []);
+    } catch (err: any) {
+      toast.error(err.message || 'Error al consultar registros de auditoría');
+    } finally {
+      setCargandoAuditoria(false);
+    }
+  };
+
+  const abrirAuditoriaParaEntidad = (entidadId: string, entidadAfectada?: string) => {
+    const nuevosFiltros = {
+      ...filtrosAuditoria,
+      entidadAfectada: entidadAfectada || '',
+    };
+    setFiltrosAuditoria(nuevosFiltros);
+    setTabActiva('auditoria');
+    cargarLogsAuditoria(nuevosFiltros);
   };
 
   const cerrarSesion = () => {
@@ -301,6 +443,11 @@ export default function PanelStaff() {
     });
   };
 
+  const obtenerHorariosPsicologo = (fechaStr: string, psicologoId?: string) => {
+    const psi = psicologoId ? psicologos.find((p) => p.id === psicologoId) : undefined;
+    return generarHorariosPorPsicologo(fechaStr, psi);
+  };
+
   const esHorarioPasado = (fecha: string, horaInicioStr: string) => {
     if (!fecha || !horaInicioStr) return false;
     const slotDate = new Date(`${fecha}T${horaInicioStr}:00`);
@@ -308,7 +455,7 @@ export default function PanelStaff() {
   };
 
   const primerHorarioDisponibleIndex = (psicologoId: string, fecha: string, excludeCitaId?: string) => {
-    const bloques = generarHorariosDisponibles(fecha);
+    const bloques = obtenerHorariosPsicologo(fecha, psicologoId);
     const idx = bloques.findIndex(
       (h) => !esHorarioPasado(fecha, h.inicio) && !esSlotOcupado(psicologoId, fecha, h.inicio, excludeCitaId)
     );
@@ -316,24 +463,33 @@ export default function PanelStaff() {
   };
 
   // --- ACCIONES DE CITAS ---
-  const handleMarcarAsistencia = async (c: any) => {
+  const handleMarcarAsistencia = (c: any) => {
     if (procesando) return;
-    // Validar en el cliente que no sea fecha futura
     const ahora = new Date();
     const tiempoHastaInicio = new Date(c.fechaHoraInicio).getTime() - ahora.getTime();
     if (tiempoHastaInicio > 30 * 60 * 1000) {
       toast.warning('No se puede marcar asistencia anticipada. La cita está programada para una fecha u hora futura.');
       return;
     }
+    setModalConfirmacion({ tipo: 'ASISTENCIA', cita: c });
+  };
 
-    if (!confirm('¿Desea marcar asistencia para esta sesión? Se descontará automáticamente 1 sesión del paquete del paciente.')) return;
+  const ejecutarConfirmacionModal = async () => {
+    if (!modalConfirmacion || procesando) return;
+    const { tipo, cita } = modalConfirmacion;
     setProcesando(true);
     try {
-      await apiFetch(`/citas/${c.id}/asistencia`, { method: 'PATCH' });
-      toast.success('Asistencia registrada y sesión consumida exitosamente.');
+      if (tipo === 'ASISTENCIA') {
+        await apiFetch(`/citas/${cita.id}/asistencia`, { method: 'PATCH' });
+        toast.success('Asistencia registrada y sesión consumida exitosamente.');
+      } else if (tipo === 'REVERTIR') {
+        await apiFetch(`/citas/${cita.id}/revertir`, { method: 'POST' });
+        toast.success('Cita revertida y sesión reintegrada exitosamente.');
+      }
+      setModalConfirmacion(null);
       cargarDatos();
     } catch (err: any) {
-      toast.error(err.message || 'Error al marcar asistencia');
+      toast.error(err.message || 'Error al procesar la acción');
     } finally {
       setProcesando(false);
     }
@@ -343,7 +499,7 @@ export default function PanelStaff() {
     e.preventDefault();
     if (procesando) return;
     setErrorModalCita(null);
-    const bloques = generarHorariosDisponibles(formCita.fecha);
+    const bloques = obtenerHorariosPsicologo(formCita.fecha, formCita.psicologoId);
     const bloque = bloques[parseInt(formCita.horarioIndex)] || bloques[0];
     if (!bloque) {
       toast.warning('La fecha seleccionada no tiene horarios hábiles disponibles (clínica cerrada).');
@@ -374,6 +530,9 @@ export default function PanelStaff() {
           fechaHoraFin,
           motivoConsulta: formCita.motivoConsulta || 'Consulta terapéutica',
           modalidad: formCita.modalidad,
+          ...(formCita.modalidad === 'VIRTUAL' && formCita.enlaceVideo.trim()
+            ? { enlaceVideo: formCita.enlaceVideo.trim() }
+            : {}),
         }),
       });
       toast.success('Cita agendada exitosamente.');
@@ -386,6 +545,7 @@ export default function PanelStaff() {
         horarioIndex: '0',
         motivoConsulta: '',
         modalidad: 'PRESENCIAL',
+        enlaceVideo: '',
       });
       cargarDatos();
     } catch (err: any) {
@@ -415,9 +575,10 @@ export default function PanelStaff() {
   const abrirModalReprogramar = (cita: any) => {
     setCitaSeleccionadaParaReprog(cita);
     const fechaActual = cita.fechaHoraInicio.split('T')[0];
+    const fechaInicial = fechaActual >= hoyStr ? fechaActual : hoyStr;
     setFormReprogramar({
-      fecha: fechaActual >= hoyStr ? fechaActual : hoyStr,
-      horarioIndex: '0',
+      fecha: fechaInicial,
+      horarioIndex: primerHorarioDisponibleIndex(cita.psicologoId, fechaInicial, cita.id),
       motivoReprogramacion: '',
     });
     setMostrarModalReprogramar(true);
@@ -426,7 +587,7 @@ export default function PanelStaff() {
   const handleReprogramarCita = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!citaSeleccionadaParaReprog || procesando) return;
-    const bloques = generarHorariosDisponibles(formReprogramar.fecha);
+    const bloques = obtenerHorariosPsicologo(formReprogramar.fecha, citaSeleccionadaParaReprog.psicologoId);
     const bloque = bloques[parseInt(formReprogramar.horarioIndex)] || bloques[0];
     if (!bloque) {
       toast.warning('La fecha seleccionada no tiene horarios disponibles en la clínica.');
@@ -548,115 +709,24 @@ export default function PanelStaff() {
   };
 
   // --- ACCIÓN EXCLUSIVA ADMINISTRADOR: REVERTIR CITA ---
-  const handleRevertirCita = async (cita: any) => {
+  const handleRevertirCita = (cita: any) => {
     if (procesando) return;
     if (usuario?.rol !== 'ADMINISTRADOR') {
       toast.error('Acción restringida exclusivamente para Administradores.');
       return;
     }
-    const nombrePaciente = cita.paciente ? `${cita.paciente.nombres} ${cita.paciente.apellidos}` : 'Paciente';
-    if (!confirm(`¿Deseas revertir administrativamente la cita de ${nombrePaciente}? Se reintegrará 1 sesión consumida al paquete y la cita volverá a estado PROGRAMADA.`)) return;
-    setProcesando(true);
-    try {
-      await apiFetch(`/citas/${cita.id}/revertir`, { method: 'POST' });
-      toast.success('Cita revertida y sesión reintegrada exitosamente.');
-      cargarDatos();
-    } catch (err: any) {
-      toast.error(err.message || 'Error al revertir la cita');
-    } finally {
-      setProcesando(false);
-    }
+    setModalConfirmacion({ tipo: 'REVERTIR', cita });
   };
 
   // Impresión formal de reporte clínico SOAP
   const handleImprimirReporte = () => {
     if (!citaSeleccionadaParaNota) return;
-    const pac = citaSeleccionadaParaNota.paciente;
-    const psi = citaSeleccionadaParaNota.psicologo;
-    const fecha = fechaCorta(citaSeleccionadaParaNota.fechaHoraInicio);
-    const hora = `${horaCorta(citaSeleccionadaParaNota.fechaHoraInicio)} - ${horaCorta(citaSeleccionadaParaNota.fechaHoraFin)}`;
-
-    const ventana = window.open('', '_blank', 'width=850,height=950');
-    if (!ventana) {
-      toast.error('Por favor permite ventanas emergentes para imprimir la nota clínica.');
-      return;
-    }
-
-    ventana.document.write(`
-      <!DOCTYPE html>
-      <html lang="es">
-      <head>
-        <meta charset="utf-8" />
-        <title>Nota SOAP - ${pac?.nombres} ${pac?.apellidos}</title>
-        <style>
-          @page { size: A4; margin: 18mm; }
-          body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #1e293b; line-height: 1.5; font-size: 13px; margin: 0; padding: 20px; }
-          .header { border-bottom: 2px solid #0f766e; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: flex-start; }
-          .logo-title { font-size: 18px; font-weight: bold; color: #0f766e; margin: 0; }
-          .logo-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
-          .doc-tag { background: #f0fdfa; border: 1px solid #ccfbf1; color: #0f766e; padding: 4px 10px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-          .meta-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; margin-bottom: 16px; font-size: 12px; }
-          .meta-label { font-weight: 600; color: #475569; }
-          .section { margin-bottom: 14px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden; }
-          .section-header { background: #f1f5f9; padding: 6px 12px; font-weight: 700; font-size: 12px; color: #0f766e; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 8px; }
-          .section-body { padding: 10px 12px; font-size: 12px; }
-          .soap-badge { background: #0f766e; color: white; border-radius: 50%; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: bold; }
-          .tag { display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 6px; font-size: 11px; margin-right: 6px; }
-          .signature-area { margin-top: 40px; display: flex; justify-content: flex-end; }
-          .signature-box { width: 250px; text-align: center; border-top: 1px solid #334155; padding-top: 8px; font-size: 11px; }
-          .confidential { margin-top: 25px; font-size: 10px; color: #94a3b8; text-align: center; border-top: 1px dashed #cbd5e1; padding-top: 10px; }
-          @media print { body { padding: 0; } }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div>
-            <h1 class="logo-title">AXIOMA — CENTRO PSICOLÓGICO</h1>
-            <p class="logo-sub">Historia Clínica Psicológica & Evolución Terapéutica Especializada</p>
-          </div>
-          <div class="doc-tag">Nota Clínica SOAP (Auditoría)</div>
-        </div>
-        <div class="meta-grid">
-          <div><span class="meta-label">Paciente:</span> ${pac?.nombres || ''} ${pac?.apellidos || ''} (DNI: ${pac?.dni || 'N/A'})</div>
-          <div><span class="meta-label">Terapeuta:</span> ${psi?.nombres || ''} ${psi?.apellidos || ''} (${psi?.numeroColegiatura || 'C.Ps.P.'})</div>
-          <div><span class="meta-label">Fecha de Sesión:</span> ${fecha} | ${hora}</div>
-          <div><span class="meta-label">Motivo Principal:</span> ${formNota.motivoConsulta || 'Consulta psicoterapéutica'}</div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">S</span><span>SUBJETIVO — Relato del Paciente</span></div>
-          <div class="section-body">${formNota.subjetivo || 'Sin registro subjetivo específico.'}</div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">O</span><span>OBJETIVO — Examen Mental & Conducta Observada</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><span class="tag"><strong>Afecto:</strong> ${formNota.afecto || 'Modulado'}</span><span class="tag"><strong>Lenguaje:</strong> ${formNota.lenguaje || 'Fluido y coherente'}</span></p>
-            <p style="margin: 0;"><strong>Conducta Observada:</strong> ${formNota.conductaObservada || 'Colaborador y orientado.'}</p>
-          </div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">A</span><span>ANÁLISIS — Interpretación Clínica & Diagnóstico</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><strong>Juicio Clínico:</strong> ${formNota.analisis || 'Evolución favorable.'}</p>
-            <p style="margin: 0 0 6px 0;"><strong>Código CIE-10:</strong> <span class="tag">${formNota.cie10 || 'No especificado'}</span></p>
-            <p style="margin: 0;"><strong>Técnicas:</strong> ${formNota.tecnicasUtilizadas || 'Técnicas cognitivo-conductuales.'}</p>
-          </div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">P</span><span>PLAN — Prescripción & Seguimiento Intersesión</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><strong>Tareas para Casa:</strong> ${formNota.tareasCasa || 'Registro de pensamientos.'}</p>
-            <p style="margin: 0;"><strong>Próxima Sesión:</strong> ${formNota.proximaSesion || 'Semanal.'}</p>
-          </div>
-        </div>
-        <div class="signature-area">
-          <div class="signature-box"><strong>Ps. ${psi?.nombres || ''} ${psi?.apellidos || ''}</strong><br/>${psi?.numeroColegiatura || 'Colegio de Psicólogos del Perú'}<br/>Firma y Sello Profesional</div>
-        </div>
-        <div class="confidential">DOCUMENTO CONFIDENCIAL — Conforme a la Ley General de Salud N° 26842 y el Código de Ética Profesional del C.Ps.P.</div>
-        <script>window.onload = function() { setTimeout(function() { window.print(); }, 250); };</script>
-      </body>
-      </html>
-    `);
-    ventana.document.close();
+    imprimirFichaSoapA4({
+      cita: citaSeleccionadaParaNota,
+      formNota,
+      modoAuditoria: true,
+      onErrorVentana: () => toast.error('Por favor permite ventanas emergentes para imprimir la nota clínica.'),
+    });
   };
 
   // --- REGISTRO DE PSICÓLOGO (HU-02) ---
@@ -702,6 +772,70 @@ export default function PanelStaff() {
       cargarDatos();
     } catch (err: any) {
       toast.error(err.message || 'Error al registrar psicólogo');
+    } finally {
+      setProcesando(false);
+    }
+  };
+
+  // --- EDITAR PERFIL Y HORARIO DE PSICÓLOGO (HU-07) ---
+  const abrirModalEditarPsicologo = (psi: any) => {
+    setPsicologoSeleccionadoParaEditar(psi);
+    const disps: any[] = psi.disponibilidades || [];
+    const dispLv = disps.find((d) => d.diaSemana !== 'SABADO' && d.estaActivo !== false);
+    const dispSab = disps.find((d) => d.diaSemana === 'SABADO' && d.estaActivo !== false);
+    const diasActivos =
+      disps.length > 0
+        ? Array.from(new Set(disps.filter((d) => d.estaActivo !== false).map((d) => String(d.diaSemana))))
+        : ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO'];
+
+    setFormEditarPsicologo({
+      nombres: psi.nombres || '',
+      apellidos: psi.apellidos || '',
+      telefono: psi.telefono || '',
+      numeroColegiatura: psi.numeroColegiatura || '',
+      especialidad: psi.especialidad || 'Psicoterapia Cognitivo-Conductual',
+      tarifaPorSesion: Number(psi.tarifaPorSesion || 80),
+      biografia: psi.biografia || '',
+      diasAtencion: diasActivos,
+      horaInicioLV: dispLv?.horaInicio || '09:00',
+      horaFinLV: dispLv?.horaFin || '18:00',
+      horaInicioSabado: dispSab?.horaInicio || '09:00',
+      horaFinSabado: dispSab?.horaFin || '13:00',
+    });
+    setMostrarModalEditarPsicologo(true);
+  };
+
+  const toggleDiaEditarPsicologo = (dia: string) => {
+    setFormEditarPsicologo((prev) => {
+      const existe = prev.diasAtencion.includes(dia);
+      const nuevos = existe
+        ? prev.diasAtencion.filter((d) => d !== dia)
+        : [...prev.diasAtencion, dia];
+      return { ...prev, diasAtencion: nuevos };
+    });
+  };
+
+  const handleActualizarPsicologo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!psicologoSeleccionadoParaEditar || procesando) return;
+    if (formEditarPsicologo.diasAtencion.length === 0) {
+      toast.error('Debes seleccionar al menos un día hábil de atención.');
+      return;
+    }
+    setProcesando(true);
+    try {
+      await apiFetch(`/psicologos/${psicologoSeleccionadoParaEditar.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...formEditarPsicologo,
+          tarifaPorSesion: Number(formEditarPsicologo.tarifaPorSesion),
+        }),
+      });
+      toast.success('Perfil y horarios del psicólogo actualizados exitosamente.');
+      setMostrarModalEditarPsicologo(false);
+      cargarDatos();
+    } catch (err: any) {
+      toast.error(err.message || 'Error al actualizar el horario del psicólogo');
     } finally {
       setProcesando(false);
     }
@@ -847,6 +981,41 @@ export default function PanelStaff() {
     }
   };
 
+  // --- REGISTRAR PAGO DE CITA INDIVIDUAL O EVALUACIÓN (HU-29, RN-01, RN-30) ---
+  const abrirModalRegistrarPagoCita = (cita: any) => {
+    setCitaSeleccionadaParaPago(cita);
+    const montoOficial = cita.tipoCita === 'EVALUACION' ? 80 : 70;
+    setFormPago({
+      monto: montoOficial,
+      metodoPago: 'Efectivo en recepción',
+      notas: '',
+    });
+    setMostrarModalPagoCita(true);
+  };
+
+  const handleRegistrarPagoCita = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!citaSeleccionadaParaPago || guardandoPago) return;
+    setGuardandoPago(true);
+    try {
+      await apiFetch(`/pagos/cita/${citaSeleccionadaParaPago.id}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          metodoPago: formPago.metodoPago,
+          notas: formPago.notas,
+        }),
+      });
+      toast.success('Pago de sesión individual registrado exitosamente.');
+      setMostrarModalPagoCita(false);
+      setCitaSeleccionadaParaPago(null);
+      cargarDatos();
+    } catch (err: any) {
+      toast.error(err.message || 'Error al registrar el pago de la cita');
+    } finally {
+      setGuardandoPago(false);
+    }
+  };
+
   // --- CREAR NUEVO PAQUETE (HU-08) ---
   const sesionesPaqueteInvalido = Number(formCrearPaquete.cantidadSesiones) < 1;
   const precioPaqueteInvalido = Number(formCrearPaquete.precio) <= 0;
@@ -916,6 +1085,7 @@ export default function PanelStaff() {
     { id: 'psicologos', Icono: UserCheck, texto: 'Cuerpo Psicológico', soloAdmin: true },
     { id: 'pacientes', Icono: Users, texto: 'Directorio de Pacientes', soloAdmin: true },
     { id: 'paquetes', Icono: PackageCheck, texto: 'Paquetes Terapéuticos', soloAdmin: true },
+    { id: 'auditoria', Icono: ShieldCheck, texto: 'Auditoría Clínica', soloAdmin: true },
   ];
 
   const metricas = [
@@ -947,8 +1117,13 @@ export default function PanelStaff() {
   const pctBajo = Math.round((conteoBajo / totalCitasMl) * 100);
   const pctMedio = Math.round((conteoMedio / totalCitasMl) * 100);
   const pctAlto = Math.round((conteoAlto / totalCitasMl) * 100);
-  const precisionPct = Math.round(((resumenMl?.precision ?? 0.846) as number) * 1000) / 10;
-  const rocAucValor = resumenMl?.rocAuc ?? 0.87;
+  const precisionPct =
+    resumenMl?.precision !== undefined
+      ? Math.round(Number(resumenMl.precision) * 1000) / 10
+      : 0;
+  const rocAucValor = resumenMl?.rocAuc ?? '—';
+  const origenDatosMl = resumenMl?.origenDatos || 'CORPUS_ACADEMICO_SIMULADO';
+  const particionesMl = resumenMl?.particiones;
   const datosDonutPrecision = [
     { name: 'Precisión del modelo', value: precisionPct, color: '#0d9488' },
     { name: 'Margen residual', value: Math.round((100 - precisionPct) * 10) / 10, color: '#e2e8f0' },
@@ -957,7 +1132,8 @@ export default function PanelStaff() {
   const tituloVista = tabActiva === 'agenda' ? 'Agenda Central & Predicción ML'
       : tabActiva === 'psicologos' ? 'Personal Médico Colegiado'
         : tabActiva === 'pacientes' ? 'Directorio de Pacientes'
-          : 'Catálogo de Paquetes Terapéuticos';
+          : tabActiva === 'auditoria' ? 'Auditoría de Operaciones & Accesos Clínicos'
+            : 'Catálogo de Paquetes Terapéuticos';
 
   return (
     <div className="flex min-h-screen flex-col bg-axioma-50 font-sans text-axiomaText-ink antialiased selection:bg-axioma-200 lg:flex-row">
@@ -1167,7 +1343,11 @@ export default function PanelStaff() {
                     </span>
                   </div>
                   <p className="text-xs leading-relaxed text-axiomaText-soft">
-                    El modelo analiza 6 variables para predecir la inasistencia (No-Show).
+                    El modelo analiza 6 variables (Regresión Logística L2) para predecir la inasistencia (No-Show).
+                  </p>
+                  <p className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                    Origen: {origenDatosMl === 'CORPUS_ACADEMICO_SIMULADO' ? 'Corpus Académico Simulado (70/15/15)' : origenDatosMl}
+                    {particionesMl ? ` • Train=${particionesMl.entrenamiento} / Val=${particionesMl.validacion} / Test=${particionesMl.prueba}` : ''}
                   </p>
                 </div>
               </div>
@@ -1314,6 +1494,38 @@ export default function PanelStaff() {
                               <span className="text-xs tabular-nums text-axiomaText-soft">
                                 {horaCorta(c.fechaHoraInicio)} - {horaCorta(c.fechaHoraFin)}
                               </span>
+                              {c.modalidad === 'VIRTUAL' && c.enlaceVideo && (
+                                <div className="mt-1 flex items-center gap-1">
+                                  <a
+                                    href={c.enlaceVideo}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-200"
+                                  >
+                                    <Video className="h-3 w-3" />
+                                    <span>Google Meet</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirDetalleCita(c)}
+                                    className="rounded border border-sky-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-50"
+                                  >
+                                    Editar Meet
+                                  </button>
+                                </div>
+                              )}
+                              {c.modalidad === 'VIRTUAL' && !c.enlaceVideo && (
+                                <div className="mt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirDetalleCita(c)}
+                                    className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                                  >
+                                    <Video className="h-3 w-3" />
+                                    <span>Asignar Meet</span>
+                                  </button>
+                                </div>
+                              )}
                             </td>
                             <td className={tdClase}>
                               {c.paquetePaciente ? (
@@ -1321,7 +1533,20 @@ export default function PanelStaff() {
                                   Sesión {c.paquetePaciente.sesionesConsumidas + 1} de {c.paquetePaciente.sesionesTotales}
                                 </span>
                               ) : (
-                                <span className="text-xs">Consulta individual</span>
+                                <div className="flex flex-col items-start gap-1">
+                                  <span className="text-xs font-medium text-axiomaText-ink">
+                                    {c.tipoCita === 'EVALUACION' ? 'Evaluación (S/. 80)' : 'Sesión individual (S/. 70)'}
+                                  </span>
+                                  {c.pago ? (
+                                    <span className="inline-flex items-center rounded-tag border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                                      ✓ PAGADA (S/. {Number(c.pago.monto).toFixed(2)})
+                                    </span>
+                                  ) : c.estado !== 'CANCELADA' && c.estado !== 'REPROGRAMADA' ? (
+                                    <span className="inline-flex items-center rounded-tag border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                                      PAGO PENDIENTE
+                                    </span>
+                                  ) : null}
+                                </div>
                               )}
                             </td>
                             <td className={tdClase}>
@@ -1339,6 +1564,18 @@ export default function PanelStaff() {
                             </td>
                             <td className={`${tdClase} text-right`}>
                               <div className="flex items-center justify-end gap-1.5">
+                                {!c.paquetePaciente && !c.pago && c.estado !== 'CANCELADA' && c.estado !== 'REPROGRAMADA' && (
+                                  <button
+                                    type="button"
+                                    disabled={procesando}
+                                    onClick={() => abrirModalRegistrarPagoCita(c)}
+                                    title="Registrar pago de sesión individual o evaluación"
+                                    className="inline-flex items-center gap-1 rounded-button bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
+                                  >
+                                    <CreditCard className="h-3.5 w-3.5" />
+                                    <span>Cobrar S/. {c.tipoCita === 'EVALUACION' ? '80' : '70'}</span>
+                                  </button>
+                                )}
                                 {c.estado === 'PROGRAMADA' && (
                                   <>
                                     <button
@@ -1369,10 +1606,19 @@ export default function PanelStaff() {
                                   </button>
                                 )}
                                 <button
-                                  onClick={() => abrirModalNota(c)}
+                                  onClick={() =>
+                                    esAdmin
+                                      ? abrirAuditoriaParaEntidad(c.id, 'EvolucionClinica')
+                                      : abrirModalNota(c)
+                                  }
+                                  title={
+                                    esAdmin
+                                      ? 'RN-26 / RN-49: El administrador consulta la trazabilidad de auditoría sin acceder al texto clínico SOAP'
+                                      : 'Ver evolución clínica SOAP'
+                                  }
                                   className={`${btnSecondary} whitespace-nowrap px-3 py-1.5 text-xs`}
                                 >
-                                  Nota SOAP
+                                  {esAdmin ? 'Auditoría SOAP' : 'Nota SOAP'}
                                 </button>
                               </div>
                             </td>
@@ -1565,7 +1811,16 @@ export default function PanelStaff() {
                   </div>
                   <div className="mt-5 flex items-center justify-between border-t border-axioma-100 pt-4 text-sm">
                     <span className="tabular-nums text-axiomaText-soft">DNI: {p.dni}</span>
-                    <span className="font-semibold text-axioma-700">S/. {p.tarifaPorSesion || 80} / sesión</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-axioma-700">S/. {p.tarifaPorSesion || 80} / sesión</span>
+                      <button
+                        type="button"
+                        onClick={() => abrirModalEditarPsicologo(p)}
+                        className={`${btnSecondary} px-2.5 py-1 text-xs`}
+                      >
+                        Editar horario
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))}
@@ -1646,9 +1901,16 @@ export default function PanelStaff() {
                               </td>
                               <td className={tdClase}>
                                 {paqueteActivo ? (
-                                  <span className={`${pastilla} ${paqueteActivo.estado === 'PENDIENTE_PAGO' ? 'bg-amber-100 text-amber-900 font-bold' : 'bg-axioma-100 text-axioma-800'}`}>
-                                    {paqueteActivo.sesionesRestantes} sesiones
-                                  </span>
+                                  <div className="flex flex-col items-start gap-1">
+                                    <span className={`${pastilla} ${paqueteActivo.estado === 'PENDIENTE_PAGO' ? 'bg-amber-100 text-amber-900 font-bold' : 'bg-axioma-100 text-axioma-800'}`}>
+                                      {paqueteActivo.sesionesRestantes} sesiones
+                                    </span>
+                                    {paqueteActivo.estado === 'ACTIVO' && paqueteActivo.sesionesRestantes > 0 && paqueteActivo.sesionesRestantes <= 2 && (
+                                      <span className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                        ⚠️ Por agotar (≤ 2 ses.)
+                                      </span>
+                                    )}
+                                  </div>
                                 ) : (
                                   <span className="text-xs">0</span>
                                 )}
@@ -1675,7 +1937,7 @@ export default function PanelStaff() {
                                   <button
                                     onClick={() => abrirModalAsignarPaquete(pac)}
                                     title="Asignar paquete prepagado"
-                                    className={`${btnPrimary} px-2.5 py-1.5 text-xs`}
+                                    className={`${btnPrimary} whitespace-nowrap px-2.5 py-1.5 text-xs`}
                                   >
                                     + Paquete
                                   </button>
@@ -1713,6 +1975,171 @@ export default function PanelStaff() {
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* ----------------- TAB: AUDITORÍA CLÍNICA (HU-35, RN-26, RN-49) ----------------- */}
+          {esAdmin && tabActiva === 'auditoria' && (
+            <div className="mt-6 space-y-4">
+              <div className="rounded-card border border-axioma-200 bg-axioma-50/70 p-4 text-xs text-axioma-900">
+                <p className="font-semibold">
+                  Confidencialidad Clínica (RN-26 y RN-49) — Trazabilidad de Auditoría (HU-35)
+                </p>
+                <p className="mt-1 text-axiomaText-soft">
+                  El administrador supervisa quién, cuándo, desde qué IP y qué operación se ejecutó sobre las historias clínicas o citas, sin exponer el contenido textual confidencial de las notas SOAP.
+                </p>
+              </div>
+
+              <div className={`${card} p-4`}>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-axiomaText-soft">Desde</label>
+                    <input
+                      type="date"
+                      value={filtrosAuditoria.fechaDesde}
+                      onChange={(e) => setFiltrosAuditoria({ ...filtrosAuditoria, fechaDesde: e.target.value })}
+                      className={`${input} py-1.5 text-xs`}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-axiomaText-soft">Hasta</label>
+                    <input
+                      type="date"
+                      value={filtrosAuditoria.fechaHasta}
+                      onChange={(e) => setFiltrosAuditoria({ ...filtrosAuditoria, fechaHasta: e.target.value })}
+                      className={`${input} py-1.5 text-xs`}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-axiomaText-soft">Acción</label>
+                    <select
+                      value={filtrosAuditoria.accion}
+                      onChange={(e) => setFiltrosAuditoria({ ...filtrosAuditoria, accion: e.target.value })}
+                      className={`${input} py-1.5 text-xs`}
+                    >
+                      <option value="">Todas las acciones</option>
+                      <option value="CREAR_EVOLUCION">CREAR_EVOLUCION</option>
+                      <option value="MODIFICAR_EVOLUCION">MODIFICAR_EVOLUCION</option>
+                      <option value="LEER_EVOLUCION">LEER_EVOLUCION</option>
+                      <option value="LEER_HISTORIA_CLINICA">LEER_HISTORIA_CLINICA</option>
+                      <option value="REVERTIR_CITA">REVERTIR_CITA</option>
+                      <option value="REGISTRAR_PAGO_CITA">REGISTRAR_PAGO_CITA</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-axiomaText-soft">Entidad</label>
+                    <select
+                      value={filtrosAuditoria.entidadAfectada}
+                      onChange={(e) => setFiltrosAuditoria({ ...filtrosAuditoria, entidadAfectada: e.target.value })}
+                      className={`${input} py-1.5 text-xs`}
+                    >
+                      <option value="">Todas las entidades</option>
+                      <option value="EvolucionClinica">EvolucionClinica</option>
+                      <option value="Paciente">Paciente</option>
+                      <option value="Cita">Cita</option>
+                      <option value="Pago">Pago</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-axiomaText-soft">ID Usuario</label>
+                    <input
+                      type="text"
+                      placeholder="Filtrar por usuarioId..."
+                      value={filtrosAuditoria.usuarioId}
+                      onChange={(e) => setFiltrosAuditoria({ ...filtrosAuditoria, usuarioId: e.target.value })}
+                      className={`${input} py-1.5 text-xs`}
+                    />
+                  </div>
+                  <div className="flex items-end gap-2">
+                    <button
+                      type="button"
+                      disabled={cargandoAuditoria}
+                      onClick={() => cargarLogsAuditoria(filtrosAuditoria)}
+                      className={`${btnPrimary} w-full py-1.5 text-xs`}
+                    >
+                      {cargandoAuditoria ? 'Filtrando...' : 'Aplicar filtros'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const limpios = {
+                          fechaDesde: '',
+                          fechaHasta: '',
+                          accion: '',
+                          usuarioId: '',
+                          entidadAfectada: '',
+                        };
+                        setFiltrosAuditoria(limpios);
+                        cargarLogsAuditoria(limpios);
+                      }}
+                      className={`${btnSecondary} px-2.5 py-1.5 text-xs`}
+                    >
+                      Limpiar
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className={`${card} overflow-hidden`}>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[900px] text-left text-sm text-axiomaText-soft">
+                    <thead className="border-b border-axioma-100 bg-axioma-50">
+                      <tr>
+                        <th className={thClase}>Fecha y Hora</th>
+                        <th className={thClase}>Usuario</th>
+                        <th className={thClase}>Acción</th>
+                        <th className={thClase}>Entidad / ID</th>
+                        <th className={thClase}>IP Cliente</th>
+                        <th className={thClase}>Detalle de Operación</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-axioma-100">
+                      {logsAuditoria.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-6 py-12 text-center text-axiomaText-soft">
+                            {cargandoAuditoria
+                              ? 'Consultando registros de auditoría...'
+                              : 'No se encontraron registros de auditoría para los filtros seleccionados.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        logsAuditoria.map((log) => (
+                          <tr key={log.id} className="transition-colors hover:bg-axioma-50">
+                            <td className={`${tdClase} whitespace-nowrap text-xs tabular-nums text-axiomaText-ink`}>
+                              {fechaCorta(log.fecha)} • {horaCorta(log.fecha)}
+                            </td>
+                            <td className={tdClase}>
+                              <p className="font-semibold text-xs text-axiomaText-ink">
+                                {log.usuario?.correo || log.usuarioId}
+                              </p>
+                              <span className="text-[11px] text-axioma-700 font-medium">
+                                {log.usuario?.rol || 'USUARIO'}
+                              </span>
+                            </td>
+                            <td className={tdClase}>
+                              <span className="inline-flex items-center rounded-tag bg-axioma-100 px-2.5 py-0.5 text-xs font-bold text-axioma-800">
+                                {log.accion}
+                              </span>
+                            </td>
+                            <td className={tdClase}>
+                              <span className="font-semibold text-xs text-axiomaText-ink">{log.entidadAfectada}</span>
+                              <span className="block font-mono text-[11px] text-axiomaText-soft truncate max-w-[180px]">
+                                {log.entidadId}
+                              </span>
+                            </td>
+                            <td className={`${tdClase} font-mono text-xs`}>
+                              {log.ip || 'Local / Interna'}
+                            </td>
+                            <td className={`${tdClase} text-xs text-axiomaText-ink`}>
+                              {log.detalles}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -1787,6 +2214,37 @@ export default function PanelStaff() {
                       </a>
                     </div>
                   )}
+                  {citaSeleccionadaParaDetalle.modalidad === 'VIRTUAL' && !citaSeleccionadaParaDetalle.enlaceVideo && (
+                    <div className="pt-2 border-t border-slate-200">
+                      <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
+                        Enlace de Google Meet aún no configurado para esta sesión virtual.
+                      </p>
+                    </div>
+                  )}
+                  {citaSeleccionadaParaDetalle.modalidad === 'VIRTUAL' && (
+                    <div className="pt-2 border-t border-slate-200 space-y-2">
+                      <label className="block text-[11px] font-semibold text-axiomaText-soft">
+                        Configurar / editar enlace Google Meet (https://meet.google.com/...):
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="url"
+                          value={enlaceVideoDetalle}
+                          onChange={(e) => setEnlaceVideoDetalle(e.target.value)}
+                          placeholder="https://meet.google.com/abc-defg-hij"
+                          className={`${input} py-1.5 text-xs`}
+                        />
+                        <button
+                          type="button"
+                          disabled={guardandoEnlaceVideo}
+                          onClick={handleGuardarEnlaceVideoDetalle}
+                          className={`${btnPrimary} shrink-0 px-3 py-1.5 text-xs disabled:opacity-50`}
+                        >
+                          {guardandoEnlaceVideo ? 'Guardando...' : 'Guardar Meet'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1804,11 +2262,15 @@ export default function PanelStaff() {
                   onClick={() => {
                     const c = citaSeleccionadaParaDetalle;
                     setMostrarModalDetalle(false);
-                    abrirModalNota(c);
+                    if (esAdmin) {
+                      abrirAuditoriaParaEntidad(c.id, 'EvolucionClinica');
+                    } else {
+                      abrirModalNota(c);
+                    }
                   }}
                   className={`${btnSecondary} px-3 py-1.5 text-xs`}
                 >
-                  Nota SOAP
+                  {esAdmin ? 'Auditoría SOAP' : 'Nota SOAP'}
                 </button>
 
                 {citaSeleccionadaParaDetalle.estado === 'PROGRAMADA' && (
@@ -2019,14 +2481,14 @@ export default function PanelStaff() {
                     <label className="block text-xs font-bold uppercase tracking-wider text-axioma-800">
                       Horario de sesión (50 min)
                     </label>
-                    {generarHorariosDisponibles(formCita.fecha).length === 0 ? (
+                    {obtenerHorariosPsicologo(formCita.fecha, formCita.psicologoId).length === 0 ? (
                       <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center text-xs font-medium text-amber-800">
-                        Domingos sin atención clínica. Selecciona un día de lunes a sábado.
+                        El terapeuta o el centro no tiene horarios de atención disponibles en esta fecha.
                       </div>
                     ) : (
                       <>
                         <div className="mt-2 grid grid-cols-2 gap-2">
-                          {generarHorariosDisponibles(formCita.fecha).map((h, i) => {
+                          {obtenerHorariosPsicologo(formCita.fecha, formCita.psicologoId).map((h, i) => {
                             const ocupado = esSlotOcupado(formCita.psicologoId, formCita.fecha, h.inicio);
                             const pasado = esHorarioPasado(formCita.fecha, h.inicio);
                             const deshabilitado = ocupado || pasado;
@@ -2037,7 +2499,7 @@ export default function PanelStaff() {
                                 type="button"
                                 disabled={deshabilitado}
                                 onClick={() => setFormCita({ ...formCita, horarioIndex: String(i) })}
-                                className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-all ${
+                                className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] ${
                                   deshabilitado
                                     ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
                                     : seleccionado
@@ -2096,6 +2558,21 @@ export default function PanelStaff() {
                       <span>📹 Virtual (Google Meet)</span>
                     </label>
                   </div>
+                  {formCita.modalidad === 'VIRTUAL' && (
+                    <div className="mt-3">
+                      <label className={label}>Enlace real de Google Meet (opcional)</label>
+                      <input
+                        type="url"
+                        value={formCita.enlaceVideo}
+                        onChange={(e) => setFormCita({ ...formCita, enlaceVideo: e.target.value })}
+                        placeholder="https://meet.google.com/abc-defg-hij"
+                        className={input}
+                      />
+                      <p className="mt-1 text-[11px] text-axiomaText-soft">
+                        Ingresa una sala real de https://meet.google.com/... o déjalo vacío si se asignará más adelante.
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-col-reverse gap-3 border-t border-axioma-100 pt-5 sm:flex-row sm:justify-end">
@@ -2118,7 +2595,7 @@ export default function PanelStaff() {
       {mostrarModalReprogramar && citaSeleccionadaParaReprog && (
         <div className={modalOverlay}>
           <div className={modalWrap}>
-            <div className={`${modalCard} max-w-lg`} role="dialog" aria-modal="true">
+            <div className={`${modalCard} max-w-2xl max-h-[92vh] overflow-y-auto`} role="dialog" aria-modal="true">
               <h3 className="font-display text-2xl font-medium tracking-heading text-axiomaText-ink">
                 Reprogramar cita médica
               </h3>
@@ -2127,59 +2604,95 @@ export default function PanelStaff() {
               </p>
 
               <form onSubmit={handleReprogramarCita} className="mt-5 space-y-4">
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div>
-                    <label htmlFor="fechaReprog" className={label}>Nueva fecha</label>
-                    <input
-                      id="fechaReprog"
-                      type="date"
-                      required
-                      min={hoyStr}
-                      value={formReprogramar.fecha}
-                      onChange={(e) => {
-                        const nuevaFecha = e.target.value;
-                        setFormReprogramar({
-                          ...formReprogramar,
-                          fecha: nuevaFecha,
-                          horarioIndex: primerHorarioDisponibleIndex(
-                            citaSeleccionadaParaReprog.psicologoId,
-                            nuevaFecha,
-                            citaSeleccionadaParaReprog.id
-                          ),
-                        });
-                      }}
-                      className={input}
-                    />
+                <div className="grid grid-cols-1 gap-4 rounded-card-sm border border-axioma-200/80 bg-axioma-50/40 p-4 sm:grid-cols-12">
+                  <div className="flex flex-col justify-between rounded-xl border border-axioma-200 bg-white p-3.5 shadow-sm sm:col-span-5">
+                    <div>
+                      <label htmlFor="fechaReprog" className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-axioma-800">
+                        <Calendar className="h-3.5 w-3.5 text-axioma-600" />
+                        <span>Nueva fecha</span>
+                      </label>
+                      <input
+                        id="fechaReprog"
+                        type="date"
+                        required
+                        min={hoyStr}
+                        value={formReprogramar.fecha}
+                        onChange={(e) => {
+                          const nuevaFecha = e.target.value;
+                          setFormReprogramar({
+                            ...formReprogramar,
+                            fecha: nuevaFecha,
+                            horarioIndex: primerHorarioDisponibleIndex(
+                              citaSeleccionadaParaReprog.psicologoId,
+                              nuevaFecha,
+                              citaSeleccionadaParaReprog.id
+                            ),
+                          });
+                        }}
+                        className={`${input} mt-2 font-medium`}
+                      />
+                    </div>
+                    <div className="mt-3 rounded-lg bg-axioma-50 p-2.5 text-xs text-axiomaText-soft">
+                      <p className="font-semibold capitalize text-axiomaText-ink">
+                        {formReprogramar.fecha
+                          ? new Date(formReprogramar.fecha + 'T00:00:00').toLocaleDateString('es-PE', {
+                              weekday: 'long',
+                              day: 'numeric',
+                              month: 'long',
+                            })
+                          : 'Seleccione una fecha'}
+                      </p>
+                      <p className="mt-0.5 text-[11px]">
+                        Sesiones de 50 min • Refrigerio 1:00 - 2:00 PM
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <label htmlFor="horarioReprog" className={label}>Nuevo horario (50 min)</label>
-                    <select
-                      id="horarioReprog"
-                      value={formReprogramar.horarioIndex}
-                      onChange={(e) => setFormReprogramar({ ...formReprogramar, horarioIndex: e.target.value })}
-                      className={input}
-                    >
-                      {generarHorariosDisponibles(formReprogramar.fecha).map((h, i) => {
-                        const ocupado = esSlotOcupado(
-                          citaSeleccionadaParaReprog.psicologoId,
-                          formReprogramar.fecha,
-                          h.inicio,
-                          citaSeleccionadaParaReprog.id
-                        );
-                        const pasado = esHorarioPasado(formReprogramar.fecha, h.inicio);
-                        const deshabilitado = ocupado || pasado;
-                        return (
-                          <option
-                            key={i}
-                            value={i}
-                            disabled={deshabilitado}
-                            className={deshabilitado ? 'bg-slate-100 text-slate-400' : 'text-axiomaText-ink'}
-                          >
-                            {h.etiqueta} {ocupado ? '— [OCUPADO]' : pasado ? '— [HORARIO PASADO]' : ''}
-                          </option>
-                        );
-                      })}
-                    </select>
+
+                  <div className="sm:col-span-7">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-axioma-800">
+                      Nuevo horario (50 min)
+                    </label>
+                    {obtenerHorariosPsicologo(formReprogramar.fecha, citaSeleccionadaParaReprog.psicologoId).length === 0 ? (
+                      <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center text-xs font-medium text-amber-800">
+                        El terapeuta o el centro no atiende en esta fecha.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          {obtenerHorariosPsicologo(formReprogramar.fecha, citaSeleccionadaParaReprog.psicologoId).map((h, i) => {
+                            const ocupado = esSlotOcupado(
+                              citaSeleccionadaParaReprog.psicologoId,
+                              formReprogramar.fecha,
+                              h.inicio,
+                              citaSeleccionadaParaReprog.id
+                            );
+                            const pasado = esHorarioPasado(formReprogramar.fecha, h.inicio);
+                            const deshabilitado = ocupado || pasado;
+                            const seleccionado = !deshabilitado && formReprogramar.horarioIndex === String(i);
+                            return (
+                              <button
+                                key={i}
+                                type="button"
+                                disabled={deshabilitado}
+                                onClick={() => setFormReprogramar({ ...formReprogramar, horarioIndex: String(i) })}
+                                className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] ${
+                                  deshabilitado
+                                    ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                                    : seleccionado
+                                      ? 'border-axioma-600 bg-axioma-600 text-white shadow-sm ring-2 ring-axioma-600/30'
+                                      : 'border-axioma-300 bg-white text-axioma-800 hover:border-axioma-600 hover:bg-axioma-50'
+                                }`}
+                              >
+                                {h.etiqueta}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-2 text-[11px] font-medium text-axiomaText-soft">
+                          Los horarios en gris no están disponibles.
+                        </p>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -2227,7 +2740,7 @@ export default function PanelStaff() {
               <div className="flex items-start justify-between border-b border-axioma-100 pb-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="rounded bg-teal-100 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-teal-800">
+                    <span className="rounded bg-axioma-100 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-axioma-800">
                       Registro SOAP
                     </span>
                     <h3 className="font-display text-xl font-medium tracking-heading text-axiomaText-ink">
@@ -2241,7 +2754,7 @@ export default function PanelStaff() {
                 <button
                   type="button"
                   onClick={handleImprimirReporte}
-                  className="inline-flex items-center gap-1.5 rounded-button border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 transition-colors hover:bg-teal-100"
+                  className="inline-flex items-center gap-1.5 rounded-button border border-axioma-200 bg-axioma-50 px-3 py-1.5 text-xs font-semibold text-axioma-800 transition-colors hover:bg-axioma-100 active:scale-[0.97]"
                   title="Imprimir o exportar ficha clínica a formato físico A4"
                 >
                   <Printer className="h-3.5 w-3.5" />
@@ -2261,16 +2774,16 @@ export default function PanelStaff() {
                 </div>
 
                 {/* SECCIÓN S: SUBJETIVO */}
-                <div className="rounded-card border border-teal-200 bg-teal-50/40 p-3.5">
+                <div className="rounded-card border border-axioma-200 bg-axioma-50/40 p-3.5">
                   <div className="mb-1.5 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-teal-700 text-xs font-bold text-white">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-axioma-700 text-xs font-bold text-white">
                       S
                     </span>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-teal-900">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-axioma-900">
                       Subjetivo — Relato y Vivencia del Consultante
                     </h4>
                   </div>
-                  <p className="mb-2 text-[11px] text-teal-800/80">
+                  <p className="mb-2 text-[11px] text-axioma-800/80">
                     Discurso verbal del paciente, motivo manifiesto, quejas principales y nivel autoreportado de malestar.
                   </p>
                   <textarea
@@ -2622,6 +3135,190 @@ export default function PanelStaff() {
                   </button>
                   <button type="submit" disabled={procesando} className={`${btnPrimary} ${tamMd} disabled:opacity-50 disabled:cursor-not-allowed`}>
                     {procesando ? 'Procesando...' : 'Guardar psicólogo'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 4A-EDIT: EDITAR PERFIL Y HORARIOS DE PSICÓLOGO (HU-07) */}
+      {/* ========================================================================= */}
+      {mostrarModalEditarPsicologo && psicologoSeleccionadoParaEditar && (
+        <div className={modalOverlay}>
+          <div className={modalWrap}>
+            <div className={`${modalCard} max-w-xl max-h-[92vh] overflow-y-auto`} role="dialog" aria-modal="true">
+              <h3 className="font-display text-2xl font-medium tracking-heading text-axiomaText-ink">
+                Editar perfil y horario del psicólogo
+              </h3>
+              <p className="mt-1 text-sm text-axiomaText-soft">
+                Actualiza la disponibilidad de atención y los datos profesionales del terapeuta.
+              </p>
+
+              <form onSubmit={handleActualizarPsicologo} className="mt-5 space-y-4">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className={label}>Nombres</label>
+                    <input
+                      type="text"
+                      required
+                      value={formEditarPsicologo.nombres}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, nombres: e.target.value })}
+                      className={input}
+                    />
+                  </div>
+                  <div>
+                    <label className={label}>Apellidos</label>
+                    <input
+                      type="text"
+                      required
+                      value={formEditarPsicologo.apellidos}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, apellidos: e.target.value })}
+                      className={input}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className={label}>Teléfono (9 dígitos)</label>
+                    <input
+                      type="tel"
+                      maxLength={9}
+                      value={formEditarPsicologo.telefono}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, telefono: e.target.value })}
+                      className={input}
+                    />
+                  </div>
+                  <div>
+                    <label className={label}>N° Colegiatura</label>
+                    <input
+                      type="text"
+                      required
+                      value={formEditarPsicologo.numeroColegiatura}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, numeroColegiatura: e.target.value })}
+                      className={input}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className={label}>Especialidad</label>
+                    <select
+                      required
+                      value={formEditarPsicologo.especialidad}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, especialidad: e.target.value })}
+                      className={input}
+                    >
+                      {ESPECIALIDADES_CLINICAS.map((esp) => (
+                        <option key={esp} value={esp}>
+                          {esp}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className={label}>Tarifa por sesión (S/.)</label>
+                    <input
+                      type="number"
+                      value={formEditarPsicologo.tarifaPorSesion}
+                      onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, tarifaPorSesion: Number(e.target.value) })}
+                      className={input}
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-card-sm border border-axioma-200 bg-axioma-50 p-4 space-y-3">
+                  <div>
+                    <h4 className="text-sm font-semibold text-axiomaText-ink">Días y Horarios de Atención (HU-07)</h4>
+                    <p className="mt-0.5 text-xs text-axiomaText-soft">
+                      Selecciona los días activos y el rango horario. El sistema verificará automáticamente que no existan conflictos con citas futuras programadas.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {(['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO'] as const).map((dia) => {
+                      const activo = formEditarPsicologo.diasAtencion.includes(dia);
+                      return (
+                        <button
+                          key={dia}
+                          type="button"
+                          onClick={() => toggleDiaEditarPsicologo(dia)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                            activo
+                              ? 'border-axioma-600 bg-axioma-600 text-white'
+                              : 'border-axioma-200 bg-white text-axiomaText-soft hover:bg-axioma-100'
+                          }`}
+                        >
+                          {dia.slice(0, 3)}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="text-xs font-medium text-axiomaText-ink">Lunes a Viernes</label>
+                      <div className="mt-1 flex items-center gap-1.5 text-xs">
+                        <input
+                          type="text"
+                          value={formEditarPsicologo.horaInicioLV}
+                          onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, horaInicioLV: e.target.value })}
+                          className="w-16 rounded border border-axioma-200 bg-white px-2 py-1 text-center font-medium"
+                          placeholder="09:00"
+                        />
+                        <span className="text-axiomaText-soft">a</span>
+                        <input
+                          type="text"
+                          value={formEditarPsicologo.horaFinLV}
+                          onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, horaFinLV: e.target.value })}
+                          className="w-16 rounded border border-axioma-200 bg-white px-2 py-1 text-center font-medium"
+                          placeholder="18:00"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="text-xs font-medium text-axiomaText-ink">Sábados</label>
+                      <div className="mt-1 flex items-center gap-1.5 text-xs">
+                        <input
+                          type="text"
+                          value={formEditarPsicologo.horaInicioSabado}
+                          onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, horaInicioSabado: e.target.value })}
+                          className="w-16 rounded border border-axioma-200 bg-white px-2 py-1 text-center font-medium"
+                          placeholder="09:00"
+                        />
+                        <span className="text-axiomaText-soft">a</span>
+                        <input
+                          type="text"
+                          value={formEditarPsicologo.horaFinSabado}
+                          onChange={(e) => setFormEditarPsicologo({ ...formEditarPsicologo, horaFinSabado: e.target.value })}
+                          className="w-16 rounded border border-axioma-200 bg-white px-2 py-1 text-center font-medium"
+                          placeholder="13:00"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-col-reverse gap-3 border-t border-axioma-100 pt-5 sm:flex-row sm:justify-end">
+                  <button
+                    type="button"
+                    disabled={procesando}
+                    onClick={() => setMostrarModalEditarPsicologo(false)}
+                    className={`${btnSecondary} ${tamMd} disabled:opacity-50`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={procesando}
+                    className={`${btnPrimary} ${tamMd} disabled:opacity-50`}
+                  >
+                    {procesando ? 'Guardando...' : 'Actualizar horario'}
                   </button>
                 </div>
               </form>
@@ -3102,6 +3799,131 @@ export default function PanelStaff() {
           </div>
         </div>
       )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: REGISTRAR PAGO DE CITA INDIVIDUAL O EVALUACIÓN (HU-29, RN-01) */}
+      {/* ========================================================================= */}
+      {mostrarModalPagoCita && citaSeleccionadaParaPago && (
+        <div className={modalOverlay}>
+          <div className={modalWrap}>
+            <div className={`${modalCard} max-w-lg`} role="dialog" aria-modal="true">
+              <div className="flex items-center gap-2">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200">
+                  <CreditCard className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-2xl font-medium tracking-heading text-axiomaText-ink">
+                    Registrar Pago de Consulta Individual
+                  </h3>
+                  <p className="text-xs text-axiomaText-soft">
+                    Paciente: <span className="font-semibold text-axiomaText-ink">{citaSeleccionadaParaPago?.paciente?.nombres} {citaSeleccionadaParaPago?.paciente?.apellidos}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-200 text-sm">
+                <div className="flex justify-between items-center text-axiomaText-ink font-medium">
+                  <span>
+                    Concepto: {citaSeleccionadaParaPago.tipoCita === 'EVALUACION' ? 'Sesión de Evaluación Inicial (RN-01)' : 'Sesión de Terapia Individual (RN-10)'}
+                  </span>
+                  <span className="text-emerald-700 font-semibold">
+                    S/. {citaSeleccionadaParaPago.tipoCita === 'EVALUACION' ? '80.00' : '70.00'}
+                  </span>
+                </div>
+                <p className="text-xs text-axiomaText-muted mt-1">
+                  El monto oficial es determinado automáticamente por el sistema según el concepto clínico y queda registrado en auditoría.
+                </p>
+              </div>
+
+              <form onSubmit={handleRegistrarPagoCita} className="mt-5 space-y-4">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="tarifaOficialCitaPanel" className={label}>Tarifa oficial (S/.)</label>
+                    <input
+                      id="tarifaOficialCitaPanel"
+                      type="text"
+                      readOnly
+                      value={`S/. ${citaSeleccionadaParaPago.tipoCita === 'EVALUACION' ? '80.00' : '70.00'}`}
+                      className={`${input} bg-slate-50 font-semibold text-axiomaText-ink cursor-not-allowed`}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="metodoPagoCitaPanel" className={label}>Método de pago</label>
+                    <select
+                      id="metodoPagoCitaPanel"
+                      value={formPago.metodoPago}
+                      onChange={(e) => setFormPago({ ...formPago, metodoPago: e.target.value })}
+                      className={input}
+                    >
+                      <option value="Efectivo en recepción">Efectivo en recepción</option>
+                      <option value="Yape / Plin">Yape / Plin</option>
+                      <option value="Transferencia BCP/BBVA">Transferencia BCP/BBVA</option>
+                      <option value="Tarjeta débito/crédito">Tarjeta débito/crédito</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="notasPagoCitaPanel" className={label}>Notas / Nro. Operación (opcional)</label>
+                  <input
+                    id="notasPagoCitaPanel"
+                    type="text"
+                    placeholder="Ej. Op. 128492 / Boleta N° 045"
+                    value={formPago.notas}
+                    onChange={(e) => setFormPago({ ...formPago, notas: e.target.value })}
+                    className={input}
+                  />
+                </div>
+
+                <div className="flex flex-col-reverse gap-3 border-t border-axioma-100 pt-5 sm:flex-row sm:justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMostrarModalPagoCita(false);
+                      setCitaSeleccionadaParaPago(null);
+                    }}
+                    disabled={guardandoPago}
+                    className={`${btnSecondary} ${tamMd}`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={guardandoPago}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-50"
+                  >
+                    {guardandoPago ? 'Procesando...' : 'Confirmar Pago de Cita'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ModalConfirmacionAxioma
+        abierto={Boolean(modalConfirmacion)}
+        titulo={
+          modalConfirmacion?.tipo === 'REVERTIR'
+            ? 'Revertir cita administrativamente'
+            : 'Confirmar asistencia a sesión'
+        }
+        descripcion={
+          modalConfirmacion?.tipo === 'REVERTIR'
+            ? 'Se reintegrará 1 sesión consumida al paquete del paciente y la cita volverá a estado PROGRAMADA.'
+            : 'Se registrará la asistencia del paciente y, si es terapia con paquete, se descontará 1 sesión.'
+        }
+        detalleContexto={
+          modalConfirmacion?.cita
+            ? `Paciente: ${modalConfirmacion.cita.paciente?.nombres || ''} ${modalConfirmacion.cita.paciente?.apellidos || ''} (${fechaCorta(modalConfirmacion.cita.fechaHoraInicio)} • ${horaCorta(modalConfirmacion.cita.fechaHoraInicio)})`
+            : undefined
+        }
+        variante={modalConfirmacion?.tipo === 'REVERTIR' ? 'revertir' : 'primario'}
+        textoConfirmar={modalConfirmacion?.tipo === 'REVERTIR' ? 'Revertir cita' : 'Confirmar asistencia'}
+        procesando={procesando}
+        onConfirmar={ejecutarConfirmacionModal}
+        onCerrar={() => setModalConfirmacion(null)}
+      />
     </div>
   );
 }

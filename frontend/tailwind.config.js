@@ -27,8 +27,6 @@ module.exports = {
         axiomaText: {
           DEFAULT: '#646464',
           muted: '#8C8C8A',
-          // NUEVOS: texto de apoyo con contraste AA sobre fondos rosa/lavanda
-          // y tinta ciruela para títulos.
           soft: '#6B6468',
           ink: '#2E1520',
         },
@@ -64,8 +62,6 @@ module.exports = {
           'Roboto',
           'sans-serif',
         ],
-        // NUEVO: serif suave para títulos. Si no se carga Fraunces en layout.tsx,
-        // cae a Georgia sin romper nada.
         display: [
           'var(--font-fraunces)',
           'Fraunces',
@@ -83,7 +79,6 @@ module.exports = {
       boxShadow: {
         'subtle': 'rgba(23, 32, 42, 0.04) 0px 1px 2px 0px',
         'dropdown': '0 10px 25px -5px rgba(23, 32, 42, 0.08), 0 8px 10px -6px rgba(23, 32, 42, 0.04)',
-        // NUEVAS: sombras teñidas del burdeos de marca (más cálidas que el gris)
         'card': '0 1px 2px rgba(67, 20, 29, 0.05), 0 10px 28px -12px rgba(67, 20, 29, 0.16)',
         'lift': '0 2px 4px rgba(67, 20, 29, 0.06), 0 18px 36px -14px rgba(67, 20, 29, 0.28)',
         'panel': '0 28px 56px -24px rgba(67, 20, 29, 0.5)',
@@ -92,15 +87,14 @@ module.exports = {
         'display': '-0.028em',
         'heading': '-0.019em',
       },
-      // NUEVO: `animate-fade-in` se usaba en la página pero no estaba definida.
       keyframes: {
         'fade-in': {
-          '0%': { opacity: '0', transform: 'translateY(4px)' },
-          '100%': { opacity: '1', transform: 'translateY(0)' },
+          '0%': { opacity: '0', transform: 'scale(0.96) translateY(4px)' },
+          '100%': { opacity: '1', transform: 'scale(1) translateY(0)' },
         },
       },
       animation: {
-        'fade-in': 'fade-in 0.2s ease-out',
+        'fade-in': 'fade-in 0.2s cubic-bezier(0.23, 1, 0.32, 1)',
       },
     },
   },

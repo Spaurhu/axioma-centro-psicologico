@@ -3,7 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CrearPsicologoDto } from './dto/crear-psicologo.dto';
 import { ActualizarPsicologoDto } from './dto/actualizar-psicologo.dto';
 import * as bcrypt from 'bcrypt';
-import { DiaSemana, Rol } from '@prisma/client';
+import { DiaSemana, EstadoCita, Rol } from '@prisma/client';
 
 @Injectable()
 export class PsicologosService {
@@ -124,19 +124,190 @@ export class PsicologosService {
     return psicologo;
   }
 
-  async actualizar(id: string, dto: ActualizarPsicologoDto) {
-    await this.buscarPorId(id);
+  private normalizarHora(horaStr: string): string {
+    const partes = String(horaStr || '').trim().split(':');
+    const hh = (partes[0] || '00').padStart(2, '0');
+    const mm = (partes[1] || '00').padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
 
-    return this.prisma.psicologo.update({
-      where: { id },
-      data: {
-        ...dto,
-      },
-      include: {
-        usuario: {
-          select: { id: true, correo: true, rol: true, estaActivo: true },
+  private extraerHoraLima(fecha: Date): string {
+    const formatter = new Intl.DateTimeFormat('es-PE', {
+      timeZone: 'America/Lima',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      hourCycle: 'h23',
+    });
+    const partes = formatter.formatToParts(fecha);
+    const hh = (partes.find((p) => p.type === 'hour')?.value || '00').padStart(2, '0');
+    const mm = (partes.find((p) => p.type === 'minute')?.value || '00').padStart(2, '0');
+    return `${hh === '24' ? '00' : hh}:${mm}`;
+  }
+
+  async actualizar(id: string, dto: ActualizarPsicologoDto) {
+    const psicologoActual = await this.buscarPorId(id);
+
+    const {
+      diasAtencion,
+      horaInicioLV,
+      horaFinLV,
+      horaInicioSabado,
+      horaFinSabado,
+      ...datosPerfil
+    } = dto;
+
+    const actualizaHorario =
+      diasAtencion !== undefined ||
+      horaInicioLV !== undefined ||
+      horaFinLV !== undefined ||
+      horaInicioSabado !== undefined ||
+      horaFinSabado !== undefined;
+
+    if (!actualizaHorario) {
+      return this.prisma.psicologo.update({
+        where: { id },
+        data: datosPerfil,
+        include: {
+          usuario: {
+            select: { id: true, correo: true, rol: true, estaActivo: true },
+          },
+          disponibilidades: true,
         },
-      },
+      });
+    }
+
+    const dispActuales = psicologoActual.disponibilidades || [];
+    const dispLvActual = dispActuales.find((d: any) => d.diaSemana !== DiaSemana.SABADO);
+    const dispSabActual = dispActuales.find((d: any) => d.diaSemana === DiaSemana.SABADO);
+
+    const inicioLV = this.normalizarHora(horaInicioLV || dispLvActual?.horaInicio || '09:00');
+    const finLV = this.normalizarHora(horaFinLV || dispLvActual?.horaFin || '18:00');
+    const inicioSab = this.normalizarHora(horaInicioSabado || dispSabActual?.horaInicio || '09:00');
+    const finSab = this.normalizarHora(horaFinSabado || dispSabActual?.horaFin || '13:00');
+
+    if (inicioLV >= finLV) {
+      throw new BadRequestException('La hora de inicio de Lunes a Viernes debe ser anterior a la hora de fin');
+    }
+    if (inicioLV < '09:00' || finLV > '18:00') {
+      throw new BadRequestException('El horario de Lunes a Viernes debe estar dentro del rango del centro (09:00 a 18:00)');
+    }
+    if (inicioSab >= finSab) {
+      throw new BadRequestException('La hora de inicio del Sábado debe ser anterior a la hora de fin');
+    }
+    if (inicioSab < '09:00' || finSab > '13:00') {
+      throw new BadRequestException('El horario del Sábado debe estar dentro del rango del centro (09:00 a 13:00)');
+    }
+
+    const diasBase =
+      diasAtencion !== undefined
+        ? diasAtencion
+        : dispActuales.length > 0
+          ? dispActuales.map((d: any) => String(d.diaSemana))
+          : ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO'];
+
+    // Deduplicar días y excluir DOMINGO para evitar bloques duplicados por (psicologoId, diaSemana)
+    const diasUnicos = Array.from(
+      new Set(
+        diasBase
+          .map((d) => String(d || '').trim().toUpperCase())
+          .filter((d) => d in DiaSemana && d !== 'DOMINGO'),
+      ),
+    ) as DiaSemana[];
+
+    if (diasUnicos.length === 0) {
+      throw new BadRequestException('Debe seleccionar al menos un día hábil de atención para el psicólogo');
+    }
+
+    const mapaNuevoHorario = new Map<DiaSemana, { horaInicio: string; horaFin: string }>();
+    for (const diaSemana of diasUnicos) {
+      const esSabado = diaSemana === DiaSemana.SABADO;
+      mapaNuevoHorario.set(diaSemana, {
+        horaInicio: esSabado ? inicioSab : inicioLV,
+        horaFin: esSabado ? finSab : finLV,
+      });
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      // Verificar que el cambio de horario no deje fuera citas futuras activas (PROGRAMADA o CONFIRMADA)
+      if (tx.cita?.findMany) {
+        const citasFuturasActivas = await tx.cita.findMany({
+          where: {
+            psicologoId: id,
+            estado: { in: [EstadoCita.PROGRAMADA, EstadoCita.CONFIRMADA] },
+            fechaHoraInicio: { gte: new Date() },
+          },
+          select: {
+            id: true,
+            fechaHoraInicio: true,
+            fechaHoraFin: true,
+            estado: true,
+          },
+        });
+
+        const diaSemanaMap: Record<number, DiaSemana> = {
+          0: DiaSemana.DOMINGO,
+          1: DiaSemana.LUNES,
+          2: DiaSemana.MARTES,
+          3: DiaSemana.MIERCOLES,
+          4: DiaSemana.JUEVES,
+          5: DiaSemana.VIERNES,
+          6: DiaSemana.SABADO,
+        };
+
+        for (const cita of citasFuturasActivas) {
+          const inicioCita = new Date(cita.fechaHoraInicio);
+          const finCita = new Date(cita.fechaHoraFin);
+          const fechaLima = new Date(inicioCita.toLocaleString('en-US', { timeZone: 'America/Lima' }));
+          const diaCita = diaSemanaMap[fechaLima.getDay()];
+          const nuevoRango = mapaNuevoHorario.get(diaCita);
+
+          const horaInicioCita = this.extraerHoraLima(inicioCita);
+          const horaFinCita = this.extraerHoraLima(finCita);
+
+          if (!nuevoRango || horaInicioCita < nuevoRango.horaInicio || horaFinCita > nuevoRango.horaFin) {
+            throw new BadRequestException(
+              `No se puede modificar el horario porque entra en conflicto con una cita futura activa (${diaCita} ${horaInicioCita} - ${horaFinCita})`,
+            );
+          }
+        }
+      }
+
+      if (Object.keys(datosPerfil).length > 0) {
+        await tx.psicologo.update({
+          where: { id },
+          data: datosPerfil,
+        });
+      }
+
+      await tx.disponibilidadPsicologo.deleteMany({
+        where: { psicologoId: id },
+      });
+
+      const disponibilidadesData = diasUnicos.map((diaSemana) => {
+        const rango = mapaNuevoHorario.get(diaSemana)!;
+        return {
+          psicologoId: id,
+          diaSemana,
+          horaInicio: rango.horaInicio,
+          horaFin: rango.horaFin,
+          estaActivo: true,
+        };
+      });
+
+      await tx.disponibilidadPsicologo.createMany({
+        data: disponibilidadesData,
+      });
+
+      return tx.psicologo.findUnique({
+        where: { id },
+        include: {
+          usuario: {
+            select: { id: true, correo: true, rol: true, estaActivo: true },
+          },
+          disponibilidades: true,
+        },
+      });
     });
   }
 

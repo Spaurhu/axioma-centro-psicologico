@@ -14,7 +14,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="es">
-      <body className="min-h-screen bg-sand-light text-ink-black antialiased selection:bg-terracotta-soft selection:text-navy-deep">
+      <body className="min-h-screen bg-axioma-50 text-axiomaText-ink antialiased selection:bg-axioma-200 selection:text-axiomaText-ink">
         {children}
         <Toaster position="top-right" richColors closeButton />
       </body>

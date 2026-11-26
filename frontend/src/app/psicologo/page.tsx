@@ -12,11 +12,14 @@ import {
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from 'recharts';
 import { apiFetch } from '@/lib/api';
 import { LogoAxioma } from '@/components/logo-axioma';
+import { ModalConfirmacionAxioma } from '@/components/modal-confirmacion';
+import { imprimirFichaSoapA4 } from '@/lib/reporte-soap';
 import {
   btnPrimary, btnSecondary, btnIcono, tamSm, tamMd, focoClaro,
   card, label, input, modalOverlay, modalWrap, modalCard,
   thClase, tdClase, pastilla, claseEstadoCita, claseRiesgo,
   fechaCorta, horaCorta, fechaYmdLocal, horaHmLocal, foco,
+  generarHorariosPorPsicologo,
 } from '@/lib/ui';
 
 type TabPsicologo = 'agenda' | 'pacientes' | 'estadisticas';
@@ -32,6 +35,7 @@ export default function PortalPsicologo() {
   const [filtroFecha, setFiltroFecha] = useState<string>('');
   const [busquedaPaciente, setBusquedaPaciente] = useState<string>('');
   const [pacienteSeleccionadoId, setPacienteSeleccionadoId] = useState<string | null>(null);
+  const [evolucionesPorPaciente, setEvolucionesPorPaciente] = useState<Record<string, any[]>>({});
   const [errorAcceso, setErrorAcceso] = useState<string | null>(null);
 
   // Modal Nota SOAP
@@ -57,12 +61,20 @@ export default function PortalPsicologo() {
   const [citaParaRecordatorio, setCitaParaRecordatorio] = useState<any>(null);
   const [enviandoRecordatorio, setEnviandoRecordatorio] = useState(false);
   const [procesando, setProcesando] = useState(false);
+  const hoyStr = new Date().toISOString().split('T')[0];
   const [formReprog, setFormReprog] = useState({
-    fecha: new Date().toISOString().split('T')[0],
-    horaInicio: '09:00',
-    horaFin: '09:50',
+    fecha: hoyStr,
+    horarioIndex: '0',
     motivo: '',
   });
+  const [modalConfirmacion, setModalConfirmacion] = useState<{
+    tipo: 'NO_ASISTIO' | 'CANCELAR';
+    cita: any;
+  } | null>(null);
+  const [motivoCancelacionModal, setMotivoCancelacionModal] = useState('');
+  const [citaParaEnlaceVideo, setCitaParaEnlaceVideo] = useState<any>(null);
+  const [enlaceVideoInput, setEnlaceVideoInput] = useState('');
+  const [guardandoEnlaceVideo, setGuardandoEnlaceVideo] = useState(false);
 
   useEffect(() => {
     const usuarioGuardado = localStorage.getItem('axioma_usuario');
@@ -80,6 +92,19 @@ export default function PortalPsicologo() {
     setUsuario(u);
     cargarCitas();
   }, []);
+
+  // Cierre accesible de modales con tecla Escape
+  useEffect(() => {
+    const alPresionarEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || procesando || guardandoNota || enviandoRecordatorio || guardandoEnlaceVideo) return;
+      if (mostrarModalNota) setMostrarModalNota(false);
+      else if (mostrarModalReprog) setMostrarModalReprog(false);
+      else if (citaParaRecordatorio) setCitaParaRecordatorio(null);
+      else if (citaParaEnlaceVideo) setCitaParaEnlaceVideo(null);
+    };
+    document.addEventListener('keydown', alPresionarEscape);
+    return () => document.removeEventListener('keydown', alPresionarEscape);
+  }, [procesando, guardandoNota, enviandoRecordatorio, guardandoEnlaceVideo, mostrarModalNota, mostrarModalReprog, citaParaRecordatorio, citaParaEnlaceVideo]);
 
   const cargarCitas = async (fecha = filtroFecha) => {
     setCargando(true);
@@ -128,37 +153,71 @@ export default function PortalPsicologo() {
     }
   };
 
-  const handleMarcarNoAsistio = async (cita: any) => {
+  const handleMarcarNoAsistio = (cita: any) => {
     if (procesando) return;
-    if (!confirm('¿Confirmas que el paciente no acudió a la sesión?')) return;
+    setModalConfirmacion({ tipo: 'NO_ASISTIO', cita });
+  };
+
+  const handleCancelar = (cita: any) => {
+    if (procesando) return;
+    setMotivoCancelacionModal('');
+    setModalConfirmacion({ tipo: 'CANCELAR', cita });
+  };
+
+  const ejecutarConfirmacionModal = async () => {
+    if (!modalConfirmacion || procesando) return;
+    const { tipo, cita } = modalConfirmacion;
     setProcesando(true);
     try {
-      await apiFetch(`/citas/${cita.id}/no-asistio`, { method: 'PATCH' });
-      toast.success('Inasistencia (No-Show) registrada.');
+      if (tipo === 'NO_ASISTIO') {
+        await apiFetch(`/citas/${cita.id}/no-asistio`, { method: 'PATCH' });
+        toast.success('Inasistencia (No-Show) registrada.');
+      } else if (tipo === 'CANCELAR') {
+        await apiFetch(`/citas/${cita.id}/cancelar`, {
+          method: 'PATCH',
+          body: JSON.stringify({ motivo: motivoCancelacionModal.trim() || 'Cancelada por el terapeuta' }),
+        });
+        toast.success('Cita cancelada.');
+      }
+      setModalConfirmacion(null);
+      setMotivoCancelacionModal('');
       cargarCitas();
     } catch (err: any) {
-      toast.error(err.message || 'Error al registrar inasistencia');
+      toast.error(err.message || 'Error al procesar la acción');
     } finally {
       setProcesando(false);
     }
   };
 
-  const handleCancelar = async (cita: any) => {
-    if (procesando) return;
-    const motivo = prompt('Motivo de cancelación:');
-    if (motivo === null) return;
-    setProcesando(true);
+  const abrirModalEnlaceVideo = (cita: any) => {
+    setCitaParaEnlaceVideo(cita);
+    setEnlaceVideoInput(cita.enlaceVideo || '');
+  };
+
+  const handleGuardarEnlaceVideo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!citaParaEnlaceVideo || guardandoEnlaceVideo) return;
+    setGuardandoEnlaceVideo(true);
     try {
-      await apiFetch(`/citas/${cita.id}/cancelar`, {
+      const actualizada = await apiFetch(`/citas/${citaParaEnlaceVideo.id}/enlace-video`, {
         method: 'PATCH',
-        body: JSON.stringify({ motivo: motivo || 'Cancelada por el terapeuta' }),
+        body: JSON.stringify({
+          enlaceVideo: enlaceVideoInput.trim() || null,
+        }),
       });
-      toast.success('Cita cancelada.');
-      cargarCitas();
+      setCitas((prev) =>
+        prev.map((c) =>
+          c.id === citaParaEnlaceVideo.id
+            ? { ...c, enlaceVideo: actualizada.enlaceVideo, modalidad: actualizada.modalidad }
+            : c,
+        ),
+      );
+      toast.success('Enlace de Google Meet actualizado exitosamente.');
+      setCitaParaEnlaceVideo(null);
     } catch (err: any) {
-      toast.error(err.message || 'Error al cancelar cita');
+      toast.error(err.message || 'Error al actualizar el enlace de Google Meet');
     } finally {
-      setProcesando(false);
+      setGuardandoEnlaceVideo(false);
     }
   };
 
@@ -285,6 +344,13 @@ export default function PortalPsicologo() {
       });
       toast.success('Nota de Evolución Clínica SOAP guardada exitosamente.');
       setMostrarModalNota(false);
+      if (citaSeleccionadaNota?.pacienteId) {
+        setEvolucionesPorPaciente((prev) => {
+          const copia = { ...prev };
+          delete copia[citaSeleccionadaNota.pacienteId];
+          return copia;
+        });
+      }
       cargarCitas();
     } catch (err: any) {
       toast.error(err.message || 'Error al guardar la nota clínica');
@@ -296,101 +362,45 @@ export default function PortalPsicologo() {
   // Impresión formal de reporte clínico SOAP
   const handleImprimirReporte = () => {
     if (!citaSeleccionadaNota) return;
-    const pac = citaSeleccionadaNota.paciente;
-    const psi = citaSeleccionadaNota.psicologo || usuario?.perfil;
-    const fecha = fechaCorta(citaSeleccionadaNota.fechaHoraInicio);
-    const hora = `${horaCorta(citaSeleccionadaNota.fechaHoraInicio)} - ${horaCorta(citaSeleccionadaNota.fechaHoraFin)}`;
+    imprimirFichaSoapA4({
+      cita: citaSeleccionadaNota,
+      formNota,
+      psicologoFallback: usuario?.perfil,
+      modoAuditoria: false,
+      onErrorVentana: () => toast.error('Por favor permite ventanas emergentes para imprimir la nota clínica.'),
+    });
+  };
 
-    const ventana = window.open('', '_blank', 'width=850,height=950');
-    if (!ventana) {
-      toast.error('Por favor permite ventanas emergentes para imprimir la nota clínica.');
-      return;
-    }
+  const esSlotOcupadoPsico = (psicologoId: string, fecha: string, horaInicioStr: string, excludeCitaId?: string) => {
+    if (!psicologoId || !fecha || !horaInicioStr) return false;
+    return citas.some((c) => {
+      if (c.estado === 'CANCELADA' || c.estado === 'REPROGRAMADA') return false;
+      if (excludeCitaId && c.id === excludeCitaId) return false;
+      if (c.psicologoId !== psicologoId) return false;
+      return fechaYmdLocal(c.fechaHoraInicio) === fecha && horaHmLocal(c.fechaHoraInicio) === horaInicioStr;
+    });
+  };
 
-    ventana.document.write(`
-      <!DOCTYPE html>
-      <html lang="es">
-      <head>
-        <meta charset="utf-8" />
-        <title>Nota SOAP - ${pac?.nombres} ${pac?.apellidos}</title>
-        <style>
-          @page { size: A4; margin: 18mm; }
-          body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #1e293b; line-height: 1.5; font-size: 13px; margin: 0; padding: 20px; }
-          .header { border-bottom: 2px solid #0f766e; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: flex-start; }
-          .logo-title { font-size: 18px; font-weight: bold; color: #0f766e; margin: 0; }
-          .logo-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
-          .doc-tag { background: #f0fdfa; border: 1px solid #ccfbf1; color: #0f766e; padding: 4px 10px; border-radius: 4px; font-size: 11px; font-weight: 600; }
-          .meta-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; margin-bottom: 16px; font-size: 12px; }
-          .meta-label { font-weight: 600; color: #475569; }
-          .section { margin-bottom: 14px; border: 1px solid #e2e8f0; border-radius: 6px; overflow: hidden; }
-          .section-header { background: #f1f5f9; padding: 6px 12px; font-weight: 700; font-size: 12px; color: #0f766e; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; gap: 8px; }
-          .section-body { padding: 10px 12px; font-size: 12px; }
-          .soap-badge { background: #0f766e; color: white; border-radius: 50%; width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: bold; }
-          .tag { display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 6px; font-size: 11px; margin-right: 6px; }
-          .signature-area { margin-top: 40px; display: flex; justify-content: flex-end; }
-          .signature-box { width: 250px; text-align: center; border-top: 1px solid #334155; padding-top: 8px; font-size: 11px; }
-          .confidential { margin-top: 25px; font-size: 10px; color: #94a3b8; text-align: center; border-top: 1px dashed #cbd5e1; padding-top: 10px; }
-          @media print { body { padding: 0; } }
-        </style>
-      </head>
-      <body>
-        <div class="header">
-          <div>
-            <h1 class="logo-title">AXIOMA — CENTRO PSICOLÓGICO</h1>
-            <p class="logo-sub">Historia Clínica Psicológica & Evolución Terapéutica Especializada</p>
-          </div>
-          <div class="doc-tag">Nota Clínica SOAP</div>
-        </div>
-        <div class="meta-grid">
-          <div><span class="meta-label">Paciente:</span> ${pac?.nombres || ''} ${pac?.apellidos || ''} (DNI: ${pac?.dni || 'N/A'})</div>
-          <div><span class="meta-label">Terapeuta:</span> ${psi?.nombres || ''} ${psi?.apellidos || ''} (${psi?.numeroColegiatura || 'C.Ps.P.'})</div>
-          <div><span class="meta-label">Fecha de Sesión:</span> ${fecha} | ${hora}</div>
-          <div><span class="meta-label">Motivo Principal:</span> ${formNota.motivoConsulta || 'Consulta psicoterapéutica'}</div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">S</span><span>SUBJETIVO — Relato del Paciente</span></div>
-          <div class="section-body">${formNota.subjetivo || 'Sin registro subjetivo específico.'}</div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">O</span><span>OBJETIVO — Examen Mental & Conducta Observada</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><span class="tag"><strong>Afecto:</strong> ${formNota.afecto || 'Modulado'}</span><span class="tag"><strong>Lenguaje:</strong> ${formNota.lenguaje || 'Fluido y coherente'}</span></p>
-            <p style="margin: 0;"><strong>Conducta Observada:</strong> ${formNota.conductaObservada || 'Colaborador y orientado.'}</p>
-          </div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">A</span><span>ANÁLISIS — Interpretación Clínica & Diagnóstico</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><strong>Juicio Clínico:</strong> ${formNota.analisis || 'Evolución favorable.'}</p>
-            <p style="margin: 0 0 6px 0;"><strong>Código CIE-10:</strong> <span class="tag">${formNota.cie10 || 'No especificado'}</span></p>
-            <p style="margin: 0;"><strong>Técnicas:</strong> ${formNota.tecnicasUtilizadas || 'Técnicas cognitivo-conductuales.'}</p>
-          </div>
-        </div>
-        <div class="section">
-          <div class="section-header"><span class="soap-badge">P</span><span>PLAN — Prescripción & Seguimiento Intersesión</span></div>
-          <div class="section-body">
-            <p style="margin: 0 0 6px 0;"><strong>Tareas para Casa:</strong> ${formNota.tareasCasa || 'Registro de pensamientos.'}</p>
-            <p style="margin: 0;"><strong>Próxima Sesión:</strong> ${formNota.proximaSesion || 'Semanal.'}</p>
-          </div>
-        </div>
-        <div class="signature-area">
-          <div class="signature-box"><strong>Ps. ${psi?.nombres || ''} ${psi?.apellidos || ''}</strong><br/>${psi?.numeroColegiatura || 'Colegio de Psicólogos del Perú'}<br/>Firma y Sello Profesional</div>
-        </div>
-        <div class="confidential">DOCUMENTO CONFIDENCIAL — Conforme a la Ley General de Salud N° 26842 y el Código de Ética Profesional del C.Ps.P.</div>
-        <script>window.onload = function() { setTimeout(function() { window.print(); }, 250); };</script>
-      </body>
-      </html>
-    `);
-    ventana.document.close();
+  const esHorarioPasadoPsico = (fecha: string, horaInicioStr: string) => {
+    if (!fecha || !horaInicioStr) return false;
+    return new Date(`${fecha}T${horaInicioStr}:00`) < new Date();
+  };
+
+  const primerHorarioDisponiblePsico = (citaObj: any, fecha: string) => {
+    const bloques = generarHorariosPorPsicologo(fecha, citaObj?.psicologo || usuario?.perfil);
+    const idx = bloques.findIndex(
+      (h) => !esHorarioPasadoPsico(fecha, h.inicio) && !esSlotOcupadoPsico(citaObj?.psicologoId, fecha, h.inicio, citaObj?.id)
+    );
+    return idx >= 0 ? String(idx) : '0';
   };
 
   const abrirModalReprogramar = (cita: any) => {
     setCitaSeleccionadaReprog(cita);
-    const fechaHora = new Date(cita.fechaHoraInicio);
+    const fechaActual = fechaYmdLocal(new Date(cita.fechaHoraInicio));
+    const fechaInicial = fechaActual >= hoyStr ? fechaActual : hoyStr;
     setFormReprog({
-      fecha: fechaYmdLocal(fechaHora),
-      horaInicio: horaHmLocal(fechaHora),
-      horaFin: horaHmLocal(new Date(cita.fechaHoraFin)),
+      fecha: fechaInicial,
+      horarioIndex: primerHorarioDisponiblePsico(cita, fechaInicial),
       motivo: '',
     });
     setMostrarModalReprog(true);
@@ -399,11 +409,27 @@ export default function PortalPsicologo() {
   const handleReprogramar = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!citaSeleccionadaReprog || procesando) return;
+    const bloques = generarHorariosPorPsicologo(formReprog.fecha, citaSeleccionadaReprog.psicologo || usuario?.perfil);
+    const bloque = bloques[parseInt(formReprog.horarioIndex)] || bloques[0];
+    if (!bloque) {
+      toast.warning('La fecha seleccionada no tiene horarios disponibles.');
+      return;
+    }
+
+    const nuevaInicio = `${formReprog.fecha}T${bloque.inicio}:00`;
+    const nuevaFin = `${formReprog.fecha}T${bloque.fin}:00`;
+
+    if (new Date(nuevaInicio) < new Date()) {
+      toast.warning('No se puede reprogramar a una fecha u hora pasada.');
+      return;
+    }
+    if (esSlotOcupadoPsico(citaSeleccionadaReprog.psicologoId, formReprog.fecha, bloque.inicio, citaSeleccionadaReprog.id)) {
+      toast.warning('El horario seleccionado ya está ocupado en tu agenda.');
+      return;
+    }
+
     setProcesando(true);
     try {
-      const nuevaInicio = `${formReprog.fecha}T${formReprog.horaInicio}:00`;
-      const nuevaFin = `${formReprog.fecha}T${formReprog.horaFin}:00`;
-
       await apiFetch(`/citas/${citaSeleccionadaReprog.id}/reprogramar`, {
         method: 'PUT',
         body: JSON.stringify({
@@ -476,6 +502,27 @@ export default function PortalPsicologo() {
     pacientesFiltrados.find((p) => p.paciente?.id === pacienteSeleccionadoId) ||
     pacientesFiltrados[0] ||
     null;
+
+  // Cargar las evoluciones clínicas desde el endpoint autorizado y auditado GET /pacientes/:id
+  // cuando se visualiza el expediente de un paciente en la pestaña "Mis Pacientes"
+  useEffect(() => {
+    const pacId = pacienteDetalleActivo?.paciente?.id;
+    if (tabActiva !== 'pacientes' || !pacId || evolucionesPorPaciente[pacId]) return;
+    let cancelado = false;
+    apiFetch(`/pacientes/${pacId}`)
+      .then((expediente) => {
+        if (!cancelado && expediente?.evolucionesClinicas) {
+          setEvolucionesPorPaciente((prev) => ({
+            ...prev,
+            [pacId]: expediente.evolucionesClinicas,
+          }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelado = true;
+    };
+  }, [tabActiva, pacienteDetalleActivo?.paciente?.id, evolucionesPorPaciente]);
 
   // Métricas de Mis Estadísticas
   const ahoraMes = new Date();
@@ -710,9 +757,42 @@ export default function PortalPsicologo() {
                               </div>
                             </td>
                             <td className={tdClase}>
-                              <span className="rounded-tag bg-axioma-100 px-2 py-0.5 text-xs font-semibold text-axioma-800">
-                                {c.tipoCita || 'TERAPIA'}
-                              </span>
+                              <div className="flex flex-col items-start gap-1">
+                                <span className="rounded-tag bg-axioma-100 px-2 py-0.5 text-xs font-semibold text-axioma-800">
+                                  {c.tipoCita || 'TERAPIA'}
+                                </span>
+                                {c.modalidad === 'VIRTUAL' && c.enlaceVideo && (
+                                  <div className="flex items-center gap-1">
+                                    <a
+                                      href={c.enlaceVideo}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-200"
+                                    >
+                                      <Video className="h-3 w-3" />
+                                      <span>Unirse a Meet</span>
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => abrirModalEnlaceVideo(c)}
+                                      className="rounded border border-sky-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-50"
+                                      title="Editar enlace Google Meet"
+                                    >
+                                      Editar Meet
+                                    </button>
+                                  </div>
+                                )}
+                                {c.modalidad === 'VIRTUAL' && !c.enlaceVideo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirModalEnlaceVideo(c)}
+                                    className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                                  >
+                                    <Video className="h-3 w-3" />
+                                    <span>Asignar Meet</span>
+                                  </button>
+                                )}
+                              </div>
                             </td>
                             <td className={tdClase}>
                               {c.nivelRiesgoInasistencia ? (
@@ -741,7 +821,7 @@ export default function PortalPsicologo() {
                                     <span>Recordar</span>
                                   </button>
                                 )}
-                                {c.estado === 'PROGRAMADA' && (
+                                {(c.estado === 'PROGRAMADA' || c.estado === 'CONFIRMADA') && (
                                   <>
                                     <button
                                       disabled={procesando}
@@ -859,7 +939,7 @@ export default function PortalPsicologo() {
                               onClick={() => setPacienteSeleccionadoId(p?.id)}
                               className={`w-full text-left px-5 py-4 transition-colors flex items-center justify-between gap-3 ${
                                 seleccionado
-                                  ? 'bg-axioma-100/80 border-l-4 border-axioma-700'
+                                  ? 'bg-axioma-100/90 ring-1 ring-inset ring-axioma-600/35'
                                   : 'hover:bg-axioma-50/70'
                               }`}
                             >
@@ -947,7 +1027,14 @@ export default function PortalPsicologo() {
                             )}
                           </div>
                         ) : (
-                          pacienteDetalleActivo.notasSoap.map((ev: any, idx: number) => {
+                          pacienteDetalleActivo.notasSoap.map((evBase: any, idx: number) => {
+                            const evolucionesCargadas =
+                              evolucionesPorPaciente[pacienteDetalleActivo.paciente?.id] || [];
+                            const evDetallada =
+                              evolucionesCargadas.find(
+                                (item: any) => item.id === evBase.id || item.citaId === evBase.citaId,
+                              ) || evBase;
+                            const ev = { ...evBase, ...evDetallada };
                             const obs = parsearObservaciones(ev.observacionesConductuales || '');
                             const soap = parsearNotaEvolucion(ev.notaEvolucion || '');
                             const numSesion = pacienteDetalleActivo.notasSoap.length - idx;
@@ -1180,7 +1267,7 @@ export default function PortalPsicologo() {
                             <div className="flex h-full flex-col items-center justify-end gap-1 w-8">
                               <span className="text-[11px] font-bold text-axioma-800">{sem.atendidas}</span>
                               <div
-                                className="w-full rounded-t bg-axioma-700 transition-all duration-300"
+                                className="w-full rounded-t bg-axioma-700 transition-[height] duration-300"
                                 style={{ height: `${Math.max(pctAtendidas, sem.atendidas > 0 ? 14 : 4)}%` }}
                                 title={`Atendidas: ${sem.atendidas}`}
                               />
@@ -1188,7 +1275,7 @@ export default function PortalPsicologo() {
                             <div className="flex h-full flex-col items-center justify-end gap-1 w-8">
                               <span className="text-[11px] font-semibold text-axiomaText-soft">{sem.programadas}</span>
                               <div
-                                className="w-full rounded-t bg-axioma-300 transition-all duration-300"
+                                className="w-full rounded-t bg-axioma-300 transition-[height] duration-300"
                                 style={{ height: `${Math.max(pctProgramadas, sem.programadas > 0 ? 14 : 4)}%` }}
                                 title={`Programadas: ${sem.programadas}`}
                               />
@@ -1196,7 +1283,7 @@ export default function PortalPsicologo() {
                             <div className="flex h-full flex-col items-center justify-end gap-1 w-8">
                               <span className="text-[11px] font-semibold text-rose-700">{sem.noAsistio}</span>
                               <div
-                                className="w-full rounded-t bg-rose-400 transition-all duration-300"
+                                className="w-full rounded-t bg-rose-400 transition-[height] duration-300"
                                 style={{ height: `${Math.max(pctNoAsistio, sem.noAsistio > 0 ? 14 : 4)}%` }}
                                 title={`No asistió: ${sem.noAsistio}`}
                               />
@@ -1338,7 +1425,7 @@ export default function PortalPsicologo() {
               <div className="flex items-start justify-between border-b border-axioma-100 pb-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="rounded bg-teal-100 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-teal-800">
+                    <span className="rounded bg-axioma-100 px-2 py-0.5 text-xs font-bold uppercase tracking-wider text-axioma-800">
                       Registro SOAP
                     </span>
                     <h3 className="font-display text-xl font-medium tracking-heading text-axiomaText-ink">
@@ -1352,7 +1439,7 @@ export default function PortalPsicologo() {
                 <button
                   type="button"
                   onClick={handleImprimirReporte}
-                  className="inline-flex items-center gap-1.5 rounded-button border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 transition-colors hover:bg-teal-100"
+                  className="inline-flex items-center gap-1.5 rounded-button border border-axioma-200 bg-axioma-50 px-3 py-1.5 text-xs font-semibold text-axioma-800 transition-colors hover:bg-axioma-100 active:scale-[0.97]"
                   title="Imprimir o exportar ficha clínica a formato físico A4"
                 >
                   <Printer className="h-3.5 w-3.5" />
@@ -1374,16 +1461,16 @@ export default function PortalPsicologo() {
                 </div>
 
                 {/* SECCIÓN S: SUBJETIVO */}
-                <div className="rounded-card border border-teal-200 bg-teal-50/40 p-3.5">
+                <div className="rounded-card border border-axioma-200 bg-axioma-50/40 p-3.5">
                   <div className="mb-1.5 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-teal-700 text-xs font-bold text-white">
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-axioma-700 text-xs font-bold text-white">
                       S
                     </span>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-teal-900">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-axioma-900">
                       Subjetivo — Relato y Vivencia del Consultante
                     </h4>
                   </div>
-                  <p className="mb-2 text-[11px] text-teal-800/80">
+                  <p className="mb-2 text-[11px] text-axioma-800/80">
                     Discurso verbal del paciente, motivo manifiesto, quejas principales, nivel subjetivo de malestar y vivencias autoreportadas.
                   </p>
                   <textarea
@@ -1559,56 +1646,111 @@ export default function PortalPsicologo() {
         </div>
       )}
 
-      {/* MODAL: REPROGRAMAR CITA */}
-      {mostrarModalReprog && (
+      {/* MODAL: REPROGRAMAR CITA CON CALENDARIO + GRID DE BOTONES */}
+      {mostrarModalReprog && citaSeleccionadaReprog && (
         <div className={modalOverlay}>
           <div className={modalWrap}>
-            <div className={`${modalCard} max-w-md`} role="dialog" aria-modal="true">
-              <h3 className="font-display text-xl font-medium tracking-heading text-axiomaText-ink">
-                Reprogramar cita
+            <div className={`${modalCard} max-w-2xl max-h-[92vh] overflow-y-auto`} role="dialog" aria-modal="true" aria-labelledby="titulo-reprog-psico">
+              <h3 id="titulo-reprog-psico" className="font-display text-2xl font-medium tracking-heading text-axiomaText-ink">
+                Reprogramar cita clínica
               </h3>
-              <p className="mt-1 text-xs text-axiomaText-soft">
-                Paciente: {citaSeleccionadaReprog?.paciente?.nombres} {citaSeleccionadaReprog?.paciente?.apellidos}
+              <p className="mt-1 text-sm text-axiomaText-soft">
+                Paciente: <strong className="text-axiomaText-ink">{citaSeleccionadaReprog?.paciente?.nombres} {citaSeleccionadaReprog?.paciente?.apellidos}</strong>
               </p>
 
-              <form onSubmit={handleReprogramar} className="mt-4 space-y-3 text-sm">
-                <div>
-                  <label className={label}>Nueva fecha</label>
-                  <input
-                    type="date"
-                    required
-                    value={formReprog.fecha}
-                    onChange={(e) => setFormReprog({ ...formReprog, fecha: e.target.value })}
-                    className={input}
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className={label}>Hora inicio</label>
-                    <input
-                      type="text"
-                      required
-                      value={formReprog.horaInicio}
-                      onChange={(e) => setFormReprog({ ...formReprog, horaInicio: e.target.value })}
-                      className={input}
-                      placeholder="09:00"
-                    />
+              <form onSubmit={handleReprogramar} className="mt-5 space-y-4 text-sm">
+                <div className="grid grid-cols-1 gap-4 rounded-card-sm border border-axioma-200/80 bg-axioma-50/40 p-4 sm:grid-cols-12">
+                  <div className="flex flex-col justify-between rounded-xl border border-axioma-200 bg-white p-3.5 shadow-sm sm:col-span-5">
+                    <div>
+                      <label htmlFor="fechaReprogPsico" className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-axioma-800">
+                        <Calendar className="h-3.5 w-3.5 text-axioma-600" />
+                        <span>Nueva fecha</span>
+                      </label>
+                      <input
+                        id="fechaReprogPsico"
+                        type="date"
+                        required
+                        min={hoyStr}
+                        value={formReprog.fecha}
+                        onChange={(e) => {
+                          const nuevaFecha = e.target.value;
+                          setFormReprog({
+                            ...formReprog,
+                            fecha: nuevaFecha,
+                            horarioIndex: primerHorarioDisponiblePsico(citaSeleccionadaReprog, nuevaFecha),
+                          });
+                        }}
+                        className={`${input} mt-2 font-medium`}
+                      />
+                    </div>
+                    <div className="mt-3 rounded-lg bg-axioma-50 p-2.5 text-xs text-axiomaText-soft">
+                      <p className="font-semibold capitalize text-axiomaText-ink">
+                        {formReprog.fecha
+                          ? new Date(formReprog.fecha + 'T00:00:00').toLocaleDateString('es-PE', {
+                              weekday: 'long',
+                              day: 'numeric',
+                              month: 'long',
+                            })
+                          : 'Seleccione una fecha'}
+                      </p>
+                      <p className="mt-0.5 text-[11px]">
+                        Sesiones de 50 min • Refrigerio 1:00 - 2:00 PM
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <label className={label}>Hora fin</label>
-                    <input
-                      type="text"
-                      required
-                      value={formReprog.horaFin}
-                      onChange={(e) => setFormReprog({ ...formReprog, horaFin: e.target.value })}
-                      className={input}
-                      placeholder="09:50"
-                    />
+
+                  <div className="sm:col-span-7">
+                    <label className="block text-xs font-bold uppercase tracking-wider text-axioma-800">
+                      Nuevo horario (50 min)
+                    </label>
+                    {generarHorariosPorPsicologo(formReprog.fecha, citaSeleccionadaReprog.psicologo || usuario?.perfil).length === 0 ? (
+                      <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-center text-xs font-medium text-amber-800">
+                        No tienes turnos configurados para la fecha seleccionada.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="mt-2 grid grid-cols-2 gap-2">
+                          {generarHorariosPorPsicologo(formReprog.fecha, citaSeleccionadaReprog.psicologo || usuario?.perfil).map((h, i) => {
+                            const ocupado = esSlotOcupadoPsico(
+                              citaSeleccionadaReprog.psicologoId,
+                              formReprog.fecha,
+                              h.inicio,
+                              citaSeleccionadaReprog.id
+                            );
+                            const pasado = esHorarioPasadoPsico(formReprog.fecha, h.inicio);
+                            const deshabilitado = ocupado || pasado;
+                            const seleccionado = !deshabilitado && formReprog.horarioIndex === String(i);
+                            return (
+                              <button
+                                key={i}
+                                type="button"
+                                disabled={deshabilitado}
+                                onClick={() => setFormReprog({ ...formReprog, horarioIndex: String(i) })}
+                                className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out active:scale-[0.97] ${
+                                  deshabilitado
+                                    ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                                    : seleccionado
+                                      ? 'border-axioma-600 bg-axioma-600 text-white shadow-sm ring-2 ring-axioma-600/30'
+                                      : 'border-axioma-300 bg-white text-axioma-800 hover:border-axioma-600 hover:bg-axioma-50'
+                                }`}
+                              >
+                                {h.etiqueta}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-2 text-[11px] font-medium text-axiomaText-soft">
+                          Los horarios en gris no están disponibles.
+                        </p>
+                      </>
+                    )}
                   </div>
                 </div>
+
                 <div>
-                  <label className={label}>Motivo de reprogramación</label>
+                  <label htmlFor="motivoReprogPsicoInput" className={label}>Motivo de reprogramación</label>
                   <input
+                    id="motivoReprogPsicoInput"
                     type="text"
                     value={formReprog.motivo}
                     onChange={(e) => setFormReprog({ ...formReprog, motivo: e.target.value })}
@@ -1616,7 +1758,7 @@ export default function PortalPsicologo() {
                     placeholder="Ej. Solicitud de cambio de horario"
                   />
                 </div>
-                <div className="flex justify-end gap-2 border-t border-axioma-100 pt-3">
+                <div className="flex flex-col-reverse gap-2.5 border-t border-axioma-100 pt-4 sm:flex-row sm:justify-end">
                   <button
                     type="button"
                     disabled={procesando}
@@ -1631,6 +1773,54 @@ export default function PortalPsicologo() {
                     className={`${btnPrimary} ${tamMd} disabled:opacity-50 disabled:cursor-not-allowed`}
                   >
                     {procesando ? 'Procesando...' : 'Guardar cambio'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIGURAR ENLACE DE GOOGLE MEET */}
+      {citaParaEnlaceVideo && (
+        <div className={modalOverlay}>
+          <div className={modalWrap}>
+            <div className={`${modalCard} max-w-md`} role="dialog" aria-modal="true">
+              <h3 className="font-display text-xl font-medium tracking-heading text-axiomaText-ink">
+                Enlace de Google Meet
+              </h3>
+              <p className="mt-1 text-xs text-axiomaText-soft">
+                Paciente: <strong className="text-axiomaText-ink">{citaParaEnlaceVideo.paciente?.nombres} {citaParaEnlaceVideo.paciente?.apellidos}</strong>
+              </p>
+              <form onSubmit={handleGuardarEnlaceVideo} className="mt-4 space-y-4">
+                <div>
+                  <label className={label}>URL de sala (https://meet.google.com/...)</label>
+                  <input
+                    type="url"
+                    value={enlaceVideoInput}
+                    onChange={(e) => setEnlaceVideoInput(e.target.value)}
+                    placeholder="https://meet.google.com/abc-defg-hij"
+                    className={input}
+                  />
+                  <p className="mt-1 text-[11px] text-axiomaText-soft">
+                    Solo se permiten enlaces HTTPS del dominio oficial meet.google.com.
+                  </p>
+                </div>
+                <div className="flex justify-end gap-2 border-t border-axioma-100 pt-4">
+                  <button
+                    type="button"
+                    disabled={guardandoEnlaceVideo}
+                    onClick={() => setCitaParaEnlaceVideo(null)}
+                    className={`${btnSecondary} ${tamMd}`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={guardandoEnlaceVideo}
+                    className={`${btnPrimary} ${tamMd}`}
+                  >
+                    {guardandoEnlaceVideo ? 'Guardando...' : 'Guardar enlace'}
                   </button>
                 </div>
               </form>
@@ -1675,6 +1865,39 @@ export default function PortalPsicologo() {
           </div>
         </div>
       )}
+
+      <ModalConfirmacionAxioma
+        abierto={Boolean(modalConfirmacion)}
+        titulo={
+          modalConfirmacion?.tipo === 'NO_ASISTIO'
+            ? 'Registrar inasistencia (No-Show)'
+            : 'Cancelar cita clínica'
+        }
+        descripcion={
+          modalConfirmacion?.tipo === 'NO_ASISTIO'
+            ? '¿Confirmas que el paciente no acudió a la sesión programada?'
+            : 'Ingresa el motivo de la cancelación de esta sesión.'
+        }
+        detalleContexto={
+          modalConfirmacion?.cita
+            ? `Paciente: ${modalConfirmacion.cita.paciente?.nombres || ''} ${modalConfirmacion.cita.paciente?.apellidos || ''} (${fechaCorta(modalConfirmacion.cita.fechaHoraInicio)} • ${horaCorta(modalConfirmacion.cita.fechaHoraInicio)})`
+            : undefined
+        }
+        variante={modalConfirmacion?.tipo === 'CANCELAR' ? 'peligro' : 'advertencia'}
+        textoConfirmar={modalConfirmacion?.tipo === 'NO_ASISTIO' ? 'Confirmar No-Show' : 'Cancelar cita'}
+        requiereMotivo={modalConfirmacion?.tipo === 'CANCELAR'}
+        valorMotivo={motivoCancelacionModal}
+        onCambiarMotivo={setMotivoCancelacionModal}
+        etiquetaMotivo="Motivo de cancelación"
+        placeholderMotivo="Ej. Reprogramación o imprevisto clínico..."
+        motivoObligatorio={false}
+        procesando={procesando}
+        onConfirmar={ejecutarConfirmacionModal}
+        onCerrar={() => {
+          setModalConfirmacion(null);
+          setMotivoCancelacionModal('');
+        }}
+      />
     </div>
   );
 }

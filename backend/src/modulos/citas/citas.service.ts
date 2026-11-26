@@ -4,6 +4,8 @@ import { MlService } from '../ml/ml.service';
 import { NotificacionesService } from '../../comun/notificaciones.service';
 import { CrearCitaDto } from './dto/crear-cita.dto';
 import { ReprogramarCitaDto } from './dto/reprogramar-cita.dto';
+import { GuardarEvolucionDto } from './dto/guardar-evolucion.dto';
+import { ActualizarEnlaceVideoDto, esUrlGoogleMeetValida } from './dto/actualizar-enlace-video.dto';
 import { EstadoCita, EstadoPaquete, DiaSemana, TipoCita, TipoMovimientoSesion, Rol, ModalidadCita, NivelRiesgo } from '@prisma/client';
 import { randomUUID } from 'crypto';
 
@@ -15,237 +17,421 @@ interface ValidarHorarioYCrucesParams {
   citaIdExcluir?: string;
 }
 
+export interface FiltrosAuditoriaDto {
+  fechaDesde?: string;
+  fechaHasta?: string;
+  accion?: string;
+  usuarioId?: string;
+  entidadAfectada?: string;
+}
+
+const PACIENTE_CITA_SELECT = {
+  id: true,
+  dni: true,
+  nombres: true,
+  apellidos: true,
+  telefono: true,
+  correo: true,
+  fechaNacimiento: true,
+  genero: true,
+  direccion: true,
+  nombreApoderado: true,
+  dniApoderado: true,
+  telefonoApoderado: true,
+  estaActivo: true,
+} as const;
+
+const PSICOLOGO_CITA_SELECT = {
+  id: true,
+  dni: true,
+  nombres: true,
+  apellidos: true,
+  telefono: true,
+  numeroColegiatura: true,
+  especialidad: true,
+  tarifaPorSesion: true,
+  biografia: true,
+  fotoUrl: true,
+  estaActivo: true,
+} as const;
+
+const PAQUETE_PACIENTE_CITA_SELECT = {
+  id: true,
+  pacienteId: true,
+  paqueteId: true,
+  psicologoId: true,
+  sesionesTotales: true,
+  sesionesConsumidas: true,
+  sesionesRestantes: true,
+  estado: true,
+  fechaCompra: true,
+  fechaExpiracion: true,
+  paquete: {
+    select: {
+      id: true,
+      nombre: true,
+      cantidadSesiones: true,
+      precio: true,
+      vigenciaDias: true,
+    },
+  },
+} as const;
+
+const PAGO_CITA_SELECT = {
+  id: true,
+  citaId: true,
+  monto: true,
+  metodoPago: true,
+  fechaPago: true,
+  notas: true,
+} as const;
+
 @Injectable()
 export class CitasService {
+  private static readonly colasReserva = new Map<string, Promise<any>>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly mlService: MlService,
     private readonly notificacionesService: NotificacionesService,
   ) {}
 
-  async crear(dto: CrearCitaDto) {
-    const inicio = this.parsearFechaLima(dto.fechaHoraInicio);
-    const fin = this.parsearFechaLima(dto.fechaHoraFin);
-    const ahora = new Date();
-
-    if (inicio < ahora) {
-      throw new BadRequestException('No se puede registrar una cita en una fecha u hora pasada');
-    }
-
-    if (fin <= inicio) {
-      throw new BadRequestException('La hora de fin debe ser posterior a la hora de inicio');
-    }
-
-    // 1. Validar que el psicólogo exista y esté activo
-    const psicologo = await this.prisma.psicologo.findUnique({
-      where: { id: dto.psicologoId },
-    });
-    if (!psicologo || !psicologo.estaActivo) {
-      throw new BadRequestException('Psicólogo no disponible o inactivo');
-    }
-
-    // 2. Validar que el paciente exista
-    const paciente = await this.prisma.paciente.findUnique({
-      where: { id: dto.pacienteId },
-      include: {
-        citas: {
-          select: { estado: true, tipoCita: true },
-        },
-      },
-    });
-    if (!paciente) {
-      throw new NotFoundException('Paciente no encontrado');
-    }
-
-    // 3. Validar horarios del centro, refrigerio, feriados, disponibilidad y cruces
-    await this.validarHorarioYCruces({
-      psicologoId: dto.psicologoId,
-      pacienteId: dto.pacienteId,
-      fechaHoraInicio: inicio,
-      fechaHoraFin: fin,
-    });
-
-    // 4. Verificar si tiene paquete y saldo disponible
-    let paquetePacienteId = dto.paquetePacienteId;
-    let tienePaqueteActivo = false;
-
-    if (paquetePacienteId) {
-      const paquete = await this.prisma.paquetePaciente.findUnique({
-        where: { id: paquetePacienteId },
-      });
-      if (paquete && paquete.estado === EstadoPaquete.PENDIENTE_PAGO) {
-        throw new BadRequestException(
-          'El paquete del paciente está pendiente de pago. No se pueden agendar sesiones hasta confirmar el pago',
-        );
-      }
-      if (paquete && paquete.fechaExpiracion && paquete.fechaExpiracion < new Date()) {
-        await this.prisma.paquetePaciente.update({
-          where: { id: paquete.id },
-          data: { estado: EstadoPaquete.VENCIDO },
-        });
-        throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
-      }
-      if (paquete && paquete.estado === EstadoPaquete.VENCIDO) {
-        throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
-      }
-      if (!paquete || paquete.pacienteId !== dto.pacienteId || paquete.estado !== EstadoPaquete.ACTIVO || paquete.sesionesRestantes <= 0) {
-        throw new BadRequestException('El paquete seleccionado no es válido o no cuenta con sesiones disponibles');
-      }
-      if (paquete.psicologoId && paquete.psicologoId !== dto.psicologoId) {
-        throw new BadRequestException(
-          'El paquete de sesiones está vinculado al psicólogo tratante original. Para cambiar de terapeuta, solicite una transferencia de caso en recepción.',
-        );
-      }
-      if (!paquete.psicologoId) {
-        await this.prisma.paquetePaciente.update({
-          where: { id: paquete.id },
-          data: { psicologoId: dto.psicologoId },
-        });
-      }
-      tienePaqueteActivo = true;
-    } else {
-      const paquetePendiente = await this.prisma.paquetePaciente.findFirst({
-        where: {
-          pacienteId: dto.pacienteId,
-          estado: EstadoPaquete.PENDIENTE_PAGO,
-        },
-      });
-
-      // Buscar si el paciente tiene algún paquete activo disponible
-      const paqueteDisponible = await this.prisma.paquetePaciente.findFirst({
-        where: {
-          pacienteId: dto.pacienteId,
-          estado: EstadoPaquete.ACTIVO,
-          sesionesRestantes: { gt: 0 },
-        },
-        orderBy: { fechaCompra: 'asc' },
-      });
-
-      if (paqueteDisponible) {
-        if (paqueteDisponible.fechaExpiracion && paqueteDisponible.fechaExpiracion < new Date()) {
-          await this.prisma.paquetePaciente.update({
-            where: { id: paqueteDisponible.id },
-            data: { estado: EstadoPaquete.VENCIDO },
-          });
-          throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
-        }
-        if (paqueteDisponible.psicologoId && paqueteDisponible.psicologoId !== dto.psicologoId) {
-          throw new BadRequestException(
-            'El paquete de sesiones está vinculado al psicólogo tratante original. Para cambiar de terapeuta, solicite una transferencia de caso en recepción.',
-          );
-        }
-        if (!paqueteDisponible.psicologoId) {
-          await this.prisma.paquetePaciente.update({
-            where: { id: paqueteDisponible.id },
-            data: { psicologoId: dto.psicologoId },
-          });
-        }
-        paquetePacienteId = paqueteDisponible.id;
-        tienePaqueteActivo = true;
-      } else if (paquetePendiente) {
-        throw new BadRequestException(
-          'El paquete del paciente está pendiente de pago. No se pueden agendar sesiones hasta confirmar el pago',
-        );
-      } else {
-        const paqueteVencido = await this.prisma.paquetePaciente.findFirst({
-          where: {
-            pacienteId: dto.pacienteId,
-            OR: [
-              { estado: EstadoPaquete.VENCIDO },
-              { estado: EstadoPaquete.ACTIVO, fechaExpiracion: { lt: new Date() } },
-            ],
-          },
-        });
-        if (paqueteVencido) {
-          if (paqueteVencido.estado !== EstadoPaquete.VENCIDO) {
-            await this.prisma.paquetePaciente.update({
-              where: { id: paqueteVencido.id },
-              data: { estado: EstadoPaquete.VENCIDO },
-            });
-          }
-          throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
-        }
-
-        const yaTieneEvaluacion = paciente.citas.some(
-          (c) =>
-            c.tipoCita === TipoCita.EVALUACION &&
-            (c.estado === EstadoCita.PROGRAMADA || c.estado === EstadoCita.ATENDIDA),
-        );
-        if (yaTieneEvaluacion) {
-          throw new BadRequestException(
-            'Ya tienes una evaluación registrada. Para continuar, adquiere un paquete en recepción.',
-          );
-        }
-      }
-    }
-
-    // 5. Inferencia de Machine Learning (No-Show Prediction)
-    const hoy = new Date();
-    const diffDias = Math.max(0, Math.ceil((inicio.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24)));
-    const fechaLimaMl = new Date(inicio.toLocaleString('en-US', { timeZone: 'America/Lima' }));
-    const diaSemanaIndex = (fechaLimaMl.getDay() + 6) % 7; // 0: Lunes, 6: Domingo
-    const hora = fechaLimaMl.getHours();
-    const turno = hora < 13 ? 0 : hora < 18 ? 1 : 2;
-
-    const inasistenciasPrevias = paciente.citas.filter((c) => c.estado === EstadoCita.NO_ASISTIO).length;
-    const citasPrevias = paciente.citas.filter((c) => c.estado === EstadoCita.ATENDIDA).length;
-
-    const prediccionMl = this.mlService.predecirInasistencia({
-      diasAnticipacion: diffDias,
-      tienePaquete: tienePaqueteActivo,
-      inasistenciasPrevias,
-      citasPrevias,
-      diaSemana: diaSemanaIndex,
-      turno,
-    });
-
-    // 6. Guardar la cita con la predicción ML
-    const modalidad = dto.modalidad === ModalidadCita.VIRTUAL ? ModalidadCita.VIRTUAL : ModalidadCita.PRESENCIAL;
-    const tipoCita =
-      dto.tipoCita ?? (tienePaqueteActivo ? TipoCita.TERAPIA : TipoCita.EVALUACION);
-    const citaId = randomUUID();
-    const enlaceVideo = modalidad === ModalidadCita.VIRTUAL
-      ? `https://meet.google.com/axioma-${citaId.slice(0, 8)}-${Date.now()}`
-      : null;
-
-    const citaCreada = await this.prisma.cita.create({
-      data: {
-        id: citaId,
-        tipoCita,
-        modalidad,
-        enlaceVideo,
-        pacienteId: dto.pacienteId,
-        psicologoId: dto.psicologoId,
-        paquetePacienteId: paquetePacienteId || null,
-        fechaHoraInicio: inicio,
-        fechaHoraFin: fin,
-        estado: EstadoCita.PROGRAMADA,
-        motivoConsulta: dto.motivoConsulta,
-        probabilidadInasistencia: prediccionMl.probabilidad,
-        nivelRiesgoInasistencia: prediccionMl.nivelRiesgo,
-      },
-      include: {
-        paciente: true,
-        psicologo: true,
-        paquetePaciente: { include: { paquete: true } },
-      },
-    });
-
-    // Notificación inmediata al paciente (Consola + Telegram)
-    this.notificacionesService.enviarConfirmacion(paciente, citaCreada);
-
-    // Acción automática ML: Si el riesgo de inasistencia es ALTO (o probabilidad > 0.60), enviar correo de confirmación obligatoria
-    if (
-      prediccionMl.nivelRiesgo === NivelRiesgo.ALTO ||
-      Number(prediccionMl.probabilidad) > 0.6
-    ) {
-      this.notificacionesService.enviarConfirmacionObligatoria(paciente, citaCreada);
-    }
-
-    return citaCreada;
+  /**
+   * Normaliza, deduplica y ordena lexicográficamente las llaves de bloqueo
+   * (por ejemplo ['pac:<pacienteId>', 'psi:<psicologoId>']) para impedir interbloqueos (deadlocks).
+   */
+  private normalizarLlavesBloqueo(llaves: Array<string | undefined | null>): string[] {
+    return Array.from(
+      new Set(
+        llaves
+          .map((k) => String(k || '').trim())
+          .filter((k) => k.length > 0),
+      ),
+    ).sort();
   }
 
-  async enviarRecordatorioManual(id: string) {
+  private async ejecutarConBloqueoSimple<T>(
+    clave: string,
+    operacion: () => Promise<T>,
+  ): Promise<T> {
+    const previa = CitasService.colasReserva.get(clave) || Promise.resolve();
+    let liberar!: () => void;
+    const actual = new Promise<void>((resolve) => {
+      liberar = resolve;
+    });
+    const encadenada = previa.then(() => actual, () => actual);
+    CitasService.colasReserva.set(clave, encadenada);
+
+    await previa.catch(() => {});
+    try {
+      return await operacion();
+    } finally {
+      liberar();
+      if (CitasService.colasReserva.get(clave) === encadenada) {
+        CitasService.colasReserva.delete(clave);
+      }
+    }
+  }
+
+  /**
+   * Serializa de forma ordenada y sin deadlocks todas las llaves involucradas en una reserva
+   * o reprogramación (paciente + psicólogo de origen/destino). Reservas que no comparten
+   * paciente ni psicólogo se ejecutan en paralelo sin bloquearse entre sí.
+   */
+  private async ejecutarConBloqueoMultiple<T>(
+    llavesCrudas: Array<string | undefined | null>,
+    operacion: (llavesOrdenadas: string[]) => Promise<T>,
+  ): Promise<T> {
+    const llavesOrdenadas = this.normalizarLlavesBloqueo(llavesCrudas);
+    if (llavesOrdenadas.length === 0) {
+      return operacion([]);
+    }
+
+    const adquirirRecursivo = async (indice: number): Promise<T> => {
+      if (indice >= llavesOrdenadas.length) {
+        return operacion(llavesOrdenadas);
+      }
+      return this.ejecutarConBloqueoSimple(llavesOrdenadas[indice], () =>
+        adquirirRecursivo(indice + 1),
+      );
+    };
+
+    return adquirirRecursivo(0);
+  }
+
+  async crear(dto: CrearCitaDto, user?: any) {
+    const llavesReserva = [`pac:${dto.pacienteId}`, `psi:${dto.psicologoId}`];
+    return this.ejecutarConBloqueoMultiple(llavesReserva, async (llavesOrdenadas) => {
+      if (user?.rol === Rol.PACIENTE && user?.paciente?.id && dto.pacienteId !== user.paciente.id) {
+        throw new ForbiddenException('No tienes permiso para agendar citas a nombre de otro paciente');
+      }
+      const inicio = this.parsearFechaLima(dto.fechaHoraInicio);
+      const fin = this.parsearFechaLima(dto.fechaHoraFin);
+      const ahora = new Date();
+
+      if (inicio < ahora) {
+        throw new BadRequestException('No se puede registrar una cita en una fecha u hora pasada');
+      }
+
+      if (fin <= inicio) {
+        throw new BadRequestException('La hora de fin debe ser posterior a la hora de inicio');
+      }
+
+      // 1. Validar que el psicólogo exista y esté activo
+      const psicologo = await this.prisma.psicologo.findUnique({
+        where: { id: dto.psicologoId },
+      });
+      if (!psicologo || !psicologo.estaActivo) {
+        throw new BadRequestException('Psicólogo no disponible o inactivo');
+      }
+
+      // 2. Validar que el paciente exista
+      const paciente = await this.prisma.paciente.findUnique({
+        where: { id: dto.pacienteId },
+        include: {
+          citas: {
+            select: { estado: true, tipoCita: true },
+          },
+        },
+      });
+      if (!paciente) {
+        throw new NotFoundException('Paciente no encontrado');
+      }
+
+      const modalidad = dto.modalidad === ModalidadCita.VIRTUAL ? ModalidadCita.VIRTUAL : ModalidadCita.PRESENCIAL;
+      let enlaceVideo: string | null = null;
+      if (dto.enlaceVideo !== undefined && dto.enlaceVideo !== null && String(dto.enlaceVideo).trim() !== '') {
+        const urlLimpia = String(dto.enlaceVideo).trim();
+        if (!esUrlGoogleMeetValida(urlLimpia)) {
+          throw new BadRequestException(
+            'El enlace de videollamada debe ser una URL HTTPS válida del dominio permitido meet.google.com (ej. https://meet.google.com/abc-defg-hij)',
+          );
+        }
+        if (user?.rol === Rol.PACIENTE) {
+          throw new ForbiddenException(
+            'El enlace de Google Meet debe ser asignado por el psicólogo o el personal del centro',
+          );
+        }
+        if (modalidad === ModalidadCita.VIRTUAL) {
+          enlaceVideo = urlLimpia;
+        }
+      }
+
+      // 3. Ejecutar adquisición de advisory locks, validación de horario/cruces (con tx),
+      //    validación de paquete y creación de la cita DENTRO de la misma transacción PostgreSQL.
+      const ejecutarTransaccionCreacion = async (tx: any) => {
+        if (typeof tx?.$executeRawUnsafe === 'function') {
+          for (const llave of llavesOrdenadas) {
+            await tx.$executeRawUnsafe(
+              'SELECT pg_advisory_xact_lock(hashtext($1))',
+              llave,
+            );
+          }
+        }
+
+        // Validación de horarios del centro, refrigerio, feriados, disponibilidad y cruces (psicólogo y paciente) usando tx
+        await this.validarHorarioYCruces(
+          {
+            psicologoId: dto.psicologoId,
+            pacienteId: dto.pacienteId,
+            fechaHoraInicio: inicio,
+            fechaHoraFin: fin,
+          },
+          tx,
+        );
+
+        let paquetePacienteId = dto.paquetePacienteId;
+        let tienePaqueteActivo = false;
+
+        if (paquetePacienteId) {
+          const paquete = await tx.paquetePaciente.findUnique({
+            where: { id: paquetePacienteId },
+          });
+          // 1. Validar primero existencia y pertenencia al paciente antes de evaluar estado o vencimiento
+          if (!paquete || paquete.pacienteId !== dto.pacienteId) {
+            throw new BadRequestException('El paquete seleccionado no es válido o no pertenece al paciente');
+          }
+          // 2. Validar estado de pago, expiración y disponibilidad de sesiones
+          if (paquete.estado === EstadoPaquete.PENDIENTE_PAGO) {
+            throw new BadRequestException(
+              'El paquete del paciente está pendiente de pago. No se pueden agendar sesiones hasta confirmar el pago',
+            );
+          }
+          if (paquete.fechaExpiracion && paquete.fechaExpiracion < new Date()) {
+            await tx.paquetePaciente.update({
+              where: { id: paquete.id },
+              data: { estado: EstadoPaquete.VENCIDO },
+            });
+            throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
+          }
+          if (paquete.estado === EstadoPaquete.VENCIDO) {
+            throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
+          }
+          if (paquete.estado !== EstadoPaquete.ACTIVO || paquete.sesionesRestantes <= 0) {
+            throw new BadRequestException('El paquete seleccionado no es válido o no cuenta con sesiones disponibles');
+          }
+          if (paquete.psicologoId && paquete.psicologoId !== dto.psicologoId) {
+            throw new BadRequestException(
+              'El paquete de sesiones está vinculado al psicólogo tratante original. Para cambiar de terapeuta, solicite una transferencia de caso en recepción.',
+            );
+          }
+          if (!paquete.psicologoId) {
+            await tx.paquetePaciente.update({
+              where: { id: paquete.id },
+              data: { psicologoId: dto.psicologoId },
+            });
+          }
+          tienePaqueteActivo = true;
+        } else {
+          const paquetePendiente = await tx.paquetePaciente.findFirst({
+            where: {
+              pacienteId: dto.pacienteId,
+              estado: EstadoPaquete.PENDIENTE_PAGO,
+            },
+          });
+
+          const paqueteDisponible = await tx.paquetePaciente.findFirst({
+            where: {
+              pacienteId: dto.pacienteId,
+              estado: EstadoPaquete.ACTIVO,
+              sesionesRestantes: { gt: 0 },
+            },
+            orderBy: { fechaCompra: 'asc' },
+          });
+
+          if (paqueteDisponible) {
+            if (paqueteDisponible.fechaExpiracion && paqueteDisponible.fechaExpiracion < new Date()) {
+              await tx.paquetePaciente.update({
+                where: { id: paqueteDisponible.id },
+                data: { estado: EstadoPaquete.VENCIDO },
+              });
+              throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
+            }
+            if (paqueteDisponible.psicologoId && paqueteDisponible.psicologoId !== dto.psicologoId) {
+              throw new BadRequestException(
+                'El paquete de sesiones está vinculado al psicólogo tratante original. Para cambiar de terapeuta, solicite una transferencia de caso en recepción.',
+              );
+            }
+            if (!paqueteDisponible.psicologoId) {
+              await tx.paquetePaciente.update({
+                where: { id: paqueteDisponible.id },
+                data: { psicologoId: dto.psicologoId },
+              });
+            }
+            paquetePacienteId = paqueteDisponible.id;
+            tienePaqueteActivo = true;
+          } else if (paquetePendiente) {
+            throw new BadRequestException(
+              'El paquete del paciente está pendiente de pago. No se pueden agendar sesiones hasta confirmar el pago',
+            );
+          } else {
+            const paqueteVencido = await tx.paquetePaciente.findFirst({
+              where: {
+                pacienteId: dto.pacienteId,
+                OR: [
+                  { estado: EstadoPaquete.VENCIDO },
+                  { estado: EstadoPaquete.ACTIVO, fechaExpiracion: { lt: new Date() } },
+                ],
+              },
+            });
+            if (paqueteVencido) {
+              if (paqueteVencido.estado !== EstadoPaquete.VENCIDO) {
+                await tx.paquetePaciente.update({
+                  where: { id: paqueteVencido.id },
+                  data: { estado: EstadoPaquete.VENCIDO },
+                });
+              }
+              throw new BadRequestException('El paquete del paciente ha expirado. Por favor, adquiera uno nuevo.');
+            }
+
+            const yaTieneEvaluacion = (paciente.citas || []).some(
+              (c: any) =>
+                c.tipoCita === TipoCita.EVALUACION &&
+                (c.estado === EstadoCita.PROGRAMADA || c.estado === EstadoCita.ATENDIDA),
+            );
+            if (yaTieneEvaluacion) {
+              throw new BadRequestException(
+                'Ya tienes una evaluación registrada. Para continuar, adquiere un paquete en recepción.',
+              );
+            }
+          }
+        }
+
+        // Inferencia de Machine Learning (No-Show Prediction)
+        const hoy = new Date();
+        const diffDias = Math.max(0, Math.ceil((inicio.getTime() - hoy.getTime()) / (1000 * 60 * 60 * 24)));
+        const fechaLimaMl = new Date(inicio.toLocaleString('en-US', { timeZone: 'America/Lima' }));
+        const diaSemanaIndex = (fechaLimaMl.getDay() + 6) % 7; // 0: Lunes, 6: Domingo
+        const hora = fechaLimaMl.getHours();
+        const turno = hora < 13 ? 0 : hora < 18 ? 1 : 2;
+
+        const inasistenciasPrevias = (paciente.citas || []).filter((c: any) => c.estado === EstadoCita.NO_ASISTIO).length;
+        const citasPrevias = (paciente.citas || []).filter((c: any) => c.estado === EstadoCita.ATENDIDA).length;
+
+        const prediccionMl = this.mlService.predecirInasistencia({
+          diasAnticipacion: diffDias,
+          tienePaquete: tienePaqueteActivo,
+          inasistenciasPrevias,
+          citasPrevias,
+          diaSemana: diaSemanaIndex,
+          turno,
+        });
+
+        const tipoCita =
+          dto.tipoCita ?? (tienePaqueteActivo ? TipoCita.TERAPIA : TipoCita.EVALUACION);
+        const citaId = randomUUID();
+
+        const creada = await tx.cita.create({
+          data: {
+            id: citaId,
+            tipoCita,
+            modalidad,
+            enlaceVideo,
+            pacienteId: dto.pacienteId,
+            psicologoId: dto.psicologoId,
+            paquetePacienteId: paquetePacienteId || null,
+            fechaHoraInicio: inicio,
+            fechaHoraFin: fin,
+            estado: EstadoCita.PROGRAMADA,
+            motivoConsulta: dto.motivoConsulta,
+            probabilidadInasistencia: prediccionMl.probabilidad,
+            nivelRiesgoInasistencia: prediccionMl.nivelRiesgo,
+          },
+          include: {
+            paciente: { select: PACIENTE_CITA_SELECT },
+            psicologo: { select: PSICOLOGO_CITA_SELECT },
+            paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+          },
+        });
+
+        return { creada, prediccionMl };
+      };
+
+      const { creada: citaCreada, prediccionMl } =
+        typeof (this.prisma as any).$transaction === 'function'
+          ? await this.prisma.$transaction(async (tx) => ejecutarTransaccionCreacion(tx))
+          : await ejecutarTransaccionCreacion(this.prisma);
+
+      // Notificación inmediata al paciente (Consola + Telegram)
+      this.notificacionesService.enviarConfirmacion(paciente, citaCreada);
+
+      // Acción automática ML: Si el riesgo de inasistencia es ALTO (o probabilidad > 0.60), enviar correo de confirmación obligatoria
+      if (
+        prediccionMl.nivelRiesgo === NivelRiesgo.ALTO ||
+        Number(prediccionMl.probabilidad) > 0.6
+      ) {
+        this.notificacionesService.enviarConfirmacionObligatoria(paciente, citaCreada);
+      }
+
+      return citaCreada;
+    });
+  }
+
+  async enviarRecordatorioManual(id: string, user?: any) {
+    if (user?.rol === Rol.PACIENTE) {
+      throw new ForbiddenException('El paciente no tiene permiso para enviar recordatorios administrativos');
+    }
+
     const cita = await this.prisma.cita.findUnique({
       where: { id },
       include: {
@@ -259,12 +445,65 @@ export class CitasService {
       throw new NotFoundException('Cita no encontrada');
     }
 
+    if (user?.rol === Rol.PSICOLOGO && (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id)) {
+      throw new ForbiddenException('Solo puede enviar recordatorios de citas de su propia agenda');
+    }
+
     await this.notificacionesService.enviarConfirmacionObligatoria(cita.paciente, cita);
 
     return {
       mensaje: 'Recordatorio de confirmación obligatoria enviado exitosamente.',
       citaId: cita.id,
     };
+  }
+
+  async actualizarEnlaceVideo(id: string, dto: ActualizarEnlaceVideoDto, user?: any) {
+    if (!user || user.rol === Rol.PACIENTE) {
+      throw new ForbiddenException('No tiene permiso para registrar o modificar enlaces de videollamada');
+    }
+
+    const cita = await this.prisma.cita.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        psicologoId: true,
+        modalidad: true,
+        estado: true,
+      },
+    });
+
+    if (!cita) {
+      throw new NotFoundException('Cita no encontrada');
+    }
+
+    if (user.rol === Rol.PSICOLOGO && (!user.psicologo?.id || cita.psicologoId !== user.psicologo.id)) {
+      throw new ForbiddenException('Solo puede configurar enlaces de videollamada en citas de su propia agenda');
+    }
+
+    let enlaceLimpio: string | null = null;
+    if (dto?.enlaceVideo !== undefined && dto?.enlaceVideo !== null && String(dto.enlaceVideo).trim() !== '') {
+      enlaceLimpio = String(dto.enlaceVideo).trim();
+      if (!esUrlGoogleMeetValida(enlaceLimpio)) {
+        throw new BadRequestException(
+          'El enlace de videollamada debe ser una URL HTTPS válida del dominio permitido meet.google.com (ej. https://meet.google.com/abc-defg-hij)',
+        );
+      }
+    }
+
+    return this.prisma.cita.update({
+      where: { id },
+      data: {
+        enlaceVideo: enlaceLimpio,
+        ...(enlaceLimpio ? { modalidad: ModalidadCita.VIRTUAL } : {}),
+      },
+      select: {
+        id: true,
+        modalidad: true,
+        enlaceVideo: true,
+        psicologoId: true,
+        pacienteId: true,
+      },
+    });
   }
 
   async listarPorFecha(fechaStr?: string, psicologoId?: string, user?: any) {
@@ -281,29 +520,114 @@ export class CitasService {
       };
     }
 
-    if (user?.rol === Rol.PSICOLOGO && user?.psicologo?.id) {
+    if (user?.rol === Rol.PSICOLOGO) {
+      if (!user?.psicologo?.id) {
+        throw new ForbiddenException('Perfil de psicólogo no válido');
+      }
       whereClause.psicologoId = user.psicologo.id;
-    } else if (user?.rol === Rol.PACIENTE && user?.paciente?.id) {
+    } else if (user?.rol === Rol.PACIENTE) {
+      if (!user?.paciente?.id) {
+        throw new ForbiddenException('Perfil de paciente no válido');
+      }
       whereClause.pacienteId = user.paciente.id;
     } else if (psicologoId) {
       whereClause.psicologoId = psicologoId;
     }
 
+    // RECEPCIONISTA y PACIENTE nunca reciben evolucionClinica en GET /citas.
+    // PSICOLOGO y ADMINISTRADOR solo reciben el identificador/indicador (sin contenido clínico SOAP),
+    // manteniendo el acceso al contenido exclusivamente mediante GET /citas/:id/evolucion.
+    const puedeRecibirIndicadorEvolucion =
+      user?.rol === Rol.PSICOLOGO || user?.rol === Rol.ADMINISTRADOR;
+    const esPaciente = user?.rol === Rol.PACIENTE;
+
     return this.prisma.cita.findMany({
       where: whereClause,
-      include: {
-        paciente: true,
-        psicologo: true,
-        paquetePaciente: { include: { paquete: true } },
-        evolucionClinica: true,
+      select: {
+        id: true,
+        pacienteId: true,
+        psicologoId: true,
+        paquetePacienteId: true,
+        tipoCita: true,
+        modalidad: true,
+        enlaceVideo: true,
+        fechaHoraInicio: true,
+        fechaHoraFin: true,
+        estado: true,
+        motivoConsulta: true,
+        notaCancelacion: true,
+        ...(!esPaciente
+          ? {
+              probabilidadInasistencia: true,
+              nivelRiesgoInasistencia: true,
+            }
+          : {}),
+        creadoEn: true,
+        actualizadoEn: true,
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+        pago: { select: PAGO_CITA_SELECT },
+        ...(puedeRecibirIndicadorEvolucion
+          ? {
+              evolucionClinica: {
+                select: {
+                  id: true,
+                  citaId: true,
+                  fechaSesion: true,
+                },
+              },
+            }
+          : {}),
+      },
+      orderBy: { fechaHoraInicio: 'asc' },
+    });
+  }
+
+  async listarHorariosOcupados(fechaStr?: string, psicologoId?: string) {
+    const whereClause: any = {
+      estado: { notIn: [EstadoCita.CANCELADA, EstadoCita.REPROGRAMADA] },
+    };
+
+    if (fechaStr) {
+      const fechaBase = fechaStr.split('T')[0];
+      const inicioDia = new Date(`${fechaBase}T00:00:00.000-05:00`);
+      const finDia = new Date(`${fechaBase}T23:59:59.999-05:00`);
+      whereClause.fechaHoraInicio = {
+        gte: inicioDia,
+        lte: finDia,
+      };
+    }
+
+    if (psicologoId) {
+      whereClause.psicologoId = psicologoId;
+    }
+
+    return this.prisma.cita.findMany({
+      where: whereClause,
+      select: {
+        id: true,
+        psicologoId: true,
+        fechaHoraInicio: true,
+        fechaHoraFin: true,
+        estado: true,
       },
       orderBy: { fechaHoraInicio: 'asc' },
     });
   }
 
   async obtenerEstadisticasPsicologo(user?: any, psicologoIdQuery?: string) {
+    if (user?.rol === Rol.PSICOLOGO) {
+      if (!user?.psicologo?.id) {
+        throw new ForbiddenException('Perfil de psicólogo no válido');
+      }
+      if (psicologoIdQuery && psicologoIdQuery !== user.psicologo.id) {
+        throw new ForbiddenException('No tiene permiso para acceder a estadísticas ni evoluciones de otro psicólogo');
+      }
+    }
+
     const targetPsicologoId =
-      user?.rol === Rol.PSICOLOGO && user?.psicologo?.id
+      user?.rol === Rol.PSICOLOGO
         ? user.psicologo.id
         : psicologoIdQuery || undefined;
 
@@ -311,11 +635,38 @@ export class CitasService {
 
     const todasCitas = await this.prisma.cita.findMany({
       where: whereClause,
-      include: {
-        paciente: true,
-        psicologo: true,
-        paquetePaciente: { include: { paquete: true } },
-        evolucionClinica: true,
+      select: {
+        id: true,
+        pacienteId: true,
+        psicologoId: true,
+        paquetePacienteId: true,
+        tipoCita: true,
+        modalidad: true,
+        enlaceVideo: true,
+        fechaHoraInicio: true,
+        fechaHoraFin: true,
+        estado: true,
+        motivoConsulta: true,
+        notaCancelacion: true,
+        probabilidadInasistencia: true,
+        nivelRiesgoInasistencia: true,
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+        // En el endpoint de estadísticas solo se expone metadato no clínico de la evolución
+        // (sin notaEvolucion, observacionesConductuales, tecnicasUtilizadas ni tareasCasa).
+        // El acceso al contenido clínico SOAP se realiza exclusivamente por los endpoints auditados.
+        evolucionClinica: {
+          select: {
+            id: true,
+            citaId: true,
+            pacienteId: true,
+            psicologoId: true,
+            fechaSesion: true,
+            creadoEn: true,
+            actualizadoEn: true,
+          },
+        },
       },
       orderBy: { fechaHoraInicio: 'desc' },
     });
@@ -422,11 +773,38 @@ export class CitasService {
   async obtenerPorId(id: string, user?: any) {
     const cita = await this.prisma.cita.findUnique({
       where: { id },
-      include: {
-        paciente: true,
-        psicologo: true,
-        paquetePaciente: { include: { paquete: true } },
-        movimientosSesion: true,
+      select: {
+        id: true,
+        pacienteId: true,
+        psicologoId: true,
+        paquetePacienteId: true,
+        tipoCita: true,
+        modalidad: true,
+        enlaceVideo: true,
+        fechaHoraInicio: true,
+        fechaHoraFin: true,
+        estado: true,
+        motivoConsulta: true,
+        notaCancelacion: true,
+        probabilidadInasistencia: true,
+        nivelRiesgoInasistencia: true,
+        creadoEn: true,
+        actualizadoEn: true,
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+        pago: { select: PAGO_CITA_SELECT },
+        movimientosSesion: {
+          select: {
+            id: true,
+            paquetePacienteId: true,
+            citaId: true,
+            tipo: true,
+            cantidad: true,
+            fecha: true,
+            motivo: true,
+          },
+        },
       },
     });
 
@@ -434,21 +812,44 @@ export class CitasService {
       throw new NotFoundException('Cita no encontrada');
     }
 
-    if (user?.rol === Rol.PSICOLOGO && user?.psicologo?.id && cita.psicologoId !== user.psicologo.id) {
+    if (user?.rol === Rol.PSICOLOGO && (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id)) {
       throw new ForbiddenException('No tiene permiso para ver esta cita');
     }
 
-    if (user?.rol === Rol.PACIENTE && user?.paciente?.id && cita.pacienteId !== user.paciente.id) {
+    if (user?.rol === Rol.PACIENTE && (!user?.paciente?.id || cita.pacienteId !== user.paciente.id)) {
       throw new ForbiddenException('No tiene permiso para ver esta cita');
     }
 
     return cita;
   }
 
-  async reprogramar(id: string, dto: ReprogramarCitaDto) {
+  async reprogramar(id: string, dto: ReprogramarCitaDto, user?: any) {
     const cita = await this.prisma.cita.findUnique({ where: { id } });
     if (!cita) {
       throw new NotFoundException('Cita no encontrada');
+    }
+
+    if (user?.rol === Rol.PACIENTE) {
+      if (!user?.paciente?.id || cita.pacienteId !== user.paciente.id) {
+        throw new ForbiddenException('No tiene permiso para reprogramar la cita de otro paciente');
+      }
+      if (cita.estado !== EstadoCita.PROGRAMADA && cita.estado !== EstadoCita.CONFIRMADA) {
+        throw new BadRequestException('Solo se pueden reprogramar citas en estado PROGRAMADA o CONFIRMADA');
+      }
+      const tiempoHastaInicio = new Date(cita.fechaHoraInicio).getTime() - Date.now();
+      if (tiempoHastaInicio < 24 * 60 * 60 * 1000) {
+        throw new BadRequestException(
+          'Las reprogramaciones por parte del paciente deben realizarse con al menos 24 horas de anticipación',
+        );
+      }
+    } else if (user?.rol === Rol.PSICOLOGO) {
+      if (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id) {
+        throw new ForbiddenException('Solo puede reprogramar citas de su propia agenda');
+      }
+    }
+
+    if (cita.estado === EstadoCita.CANCELADA || cita.estado === EstadoCita.ATENDIDA || cita.estado === EstadoCita.NO_ASISTIO) {
+      throw new BadRequestException(`No se puede reprogramar una cita en estado ${cita.estado}`);
     }
 
     const nuevaInicio = this.parsearFechaLima(dto.nuevaFechaHoraInicio);
@@ -463,33 +864,105 @@ export class CitasService {
       throw new BadRequestException('La nueva hora de fin debe ser posterior a la de inicio');
     }
 
-    // Validar horarios del centro, refrigerio, feriados, disponibilidad y cruces (excluyendo cita actual)
-    await this.validarHorarioYCruces({
-      psicologoId: cita.psicologoId,
-      pacienteId: cita.pacienteId,
-      fechaHoraInicio: nuevaInicio,
-      fechaHoraFin: nuevaFin,
-      citaIdExcluir: id,
+    // Considerar tanto el psicólogo de origen como el de destino (si se especificara), además del paciente.
+    // Normalizar, deduplicar y ordenar lexicográficamente las llaves antes de adquirir los bloqueos.
+    const psicologoOrigenId = cita.psicologoId;
+    const psicologoDestinoId = (dto as any)?.nuevoPsicologoId || (dto as any)?.psicologoId || cita.psicologoId;
+    const llavesReprogramacion = [
+      `pac:${cita.pacienteId}`,
+      `psi:${psicologoOrigenId}`,
+      `psi:${psicologoDestinoId}`,
+    ];
+
+    return this.ejecutarConBloqueoMultiple(llavesReprogramacion, async (llavesOrdenadas) => {
+      const actualizarCitaFn = async (tx: any) => {
+        if (typeof tx?.$executeRawUnsafe === 'function') {
+          for (const llave of llavesOrdenadas) {
+            await tx.$executeRawUnsafe(
+              'SELECT pg_advisory_xact_lock(hashtext($1))',
+              llave,
+            );
+          }
+        }
+
+        // Ejecutar validación de horarios y cruces (psicólogo y paciente) DENTRO de la transacción usando tx
+        await this.validarHorarioYCruces(
+          {
+            psicologoId: psicologoDestinoId,
+            pacienteId: cita.pacienteId,
+            fechaHoraInicio: nuevaInicio,
+            fechaHoraFin: nuevaFin,
+            citaIdExcluir: id,
+          },
+          tx,
+        );
+
+        return tx.cita.update({
+          where: { id },
+          data: {
+            psicologoId: psicologoDestinoId,
+            fechaHoraInicio: nuevaInicio,
+            fechaHoraFin: nuevaFin,
+            estado: EstadoCita.PROGRAMADA,
+            notaCancelacion: dto.motivoReprogramacion
+              ? `Reprogramada: ${dto.motivoReprogramacion}`
+              : cita.notaCancelacion,
+          },
+          include: {
+            paciente: { select: PACIENTE_CITA_SELECT },
+            psicologo: { select: PSICOLOGO_CITA_SELECT },
+          },
+        });
+      };
+
+      return typeof (this.prisma as any).$transaction === 'function'
+        ? await this.prisma.$transaction(async (tx) => actualizarCitaFn(tx))
+        : await actualizarCitaFn(this.prisma);
     });
+  }
+
+  async confirmarCita(id: string, user?: any) {
+    const cita = await this.prisma.cita.findUnique({
+      where: { id },
+      include: {
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+      },
+    });
+
+    if (!cita) {
+      throw new NotFoundException('Cita no encontrada');
+    }
+
+    if (user?.rol === Rol.PACIENTE) {
+      if (!user?.paciente?.id || cita.pacienteId !== user.paciente.id) {
+        throw new ForbiddenException('No tiene permiso para confirmar la cita de otro paciente');
+      }
+    } else if (user?.rol === Rol.PSICOLOGO) {
+      if (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id) {
+        throw new ForbiddenException('No tiene permiso para confirmar una cita ajena');
+      }
+    }
+
+    if (cita.estado === EstadoCita.CONFIRMADA) {
+      return cita;
+    }
+
+    if (cita.estado !== EstadoCita.PROGRAMADA) {
+      throw new BadRequestException(`Solo se pueden confirmar citas programadas (estado actual: ${cita.estado})`);
+    }
 
     return this.prisma.cita.update({
       where: { id },
-      data: {
-        fechaHoraInicio: nuevaInicio,
-        fechaHoraFin: nuevaFin,
-        estado: EstadoCita.PROGRAMADA,
-        notaCancelacion: dto.motivoReprogramacion
-          ? `Reprogramada: ${dto.motivoReprogramacion}`
-          : cita.notaCancelacion,
-      },
+      data: { estado: EstadoCita.CONFIRMADA },
       include: {
-        paciente: true,
-        psicologo: true,
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
       },
     });
   }
 
-  async cancelar(id: string, motivo: string, usuarioId?: string) {
+  async cancelar(id: string, motivo: string, usuarioId?: string, user?: any) {
     const cita = await this.prisma.cita.findUnique({
       where: { id },
       include: {
@@ -500,8 +973,20 @@ export class CitasService {
     if (!cita) {
       throw new NotFoundException('Cita no encontrada');
     }
+    if (user?.rol === Rol.PACIENTE) {
+      if (!user?.paciente?.id || cita.pacienteId !== user.paciente.id) {
+        throw new ForbiddenException('No tiene permiso para cancelar la cita de otro paciente');
+      }
+    } else if (user?.rol === Rol.PSICOLOGO) {
+      if (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id) {
+        throw new ForbiddenException('Solo puede cancelar citas de su propia agenda');
+      }
+    }
     if (cita.estado === EstadoCita.CANCELADA) {
       throw new BadRequestException('La cita ya se encuentra cancelada');
+    }
+    if (cita.estado === EstadoCita.ATENDIDA || cita.estado === EstadoCita.NO_ASISTIO) {
+      throw new BadRequestException(`No se puede cancelar una cita en estado ${cita.estado}`);
     }
 
     const ahora = Date.now();
@@ -546,7 +1031,11 @@ export class CitasService {
             estado: EstadoCita.CANCELADA,
             notaCancelacion: motivo ? `Cancelación tardía (<24h): ${motivo}` : 'Cancelación tardía (<24h)',
           },
-          include: { paciente: true, psicologo: true, paquetePaciente: true },
+          include: {
+            paciente: { select: PACIENTE_CITA_SELECT },
+            psicologo: { select: PSICOLOGO_CITA_SELECT },
+            paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+          },
         });
       });
     }
@@ -557,11 +1046,19 @@ export class CitasService {
         estado: EstadoCita.CANCELADA,
         notaCancelacion: motivo,
       },
-      include: { paciente: true, psicologo: true, paquetePaciente: true },
+      include: {
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+      },
     });
   }
 
-  async marcarAsistencia(id: string, usuarioId?: string) {
+  async marcarAsistencia(id: string, usuarioId?: string, user?: any) {
+    if (user?.rol === Rol.PACIENTE) {
+      throw new ForbiddenException('El paciente no tiene permiso para registrar asistencia');
+    }
+
     const cita = await this.prisma.cita.findUnique({
       where: { id },
       include: {
@@ -572,6 +1069,12 @@ export class CitasService {
 
     if (!cita) {
       throw new NotFoundException('Cita no encontrada');
+    }
+
+    if (user?.rol === Rol.PSICOLOGO && (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id)) {
+      throw new ForbiddenException(
+        'No tiene permiso para registrar la asistencia de una cita perteneciente a otro psicólogo',
+      );
     }
 
     if (cita.estado === EstadoCita.ATENDIDA) {
@@ -596,7 +1099,11 @@ export class CitasService {
       return this.prisma.cita.update({
         where: { id },
         data: { estado: EstadoCita.ATENDIDA },
-        include: { paciente: true, psicologo: true, paquetePaciente: true },
+        include: {
+          paciente: { select: PACIENTE_CITA_SELECT },
+          psicologo: { select: PSICOLOGO_CITA_SELECT },
+          paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+        },
       });
     }
 
@@ -652,7 +1159,11 @@ export class CitasService {
         return tx.cita.update({
           where: { id },
           data: { estado: EstadoCita.ATENDIDA },
-          include: { paciente: true, psicologo: true, paquetePaciente: true },
+          include: {
+            paciente: { select: PACIENTE_CITA_SELECT },
+            psicologo: { select: PSICOLOGO_CITA_SELECT },
+            paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+          },
         });
       });
     }
@@ -661,11 +1172,19 @@ export class CitasService {
     return this.prisma.cita.update({
       where: { id },
       data: { estado: EstadoCita.ATENDIDA },
-      include: { paciente: true, psicologo: true, paquetePaciente: true },
+      include: {
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+      },
     });
   }
 
-  async marcarNoAsistio(id: string, usuarioId?: string) {
+  async marcarNoAsistio(id: string, usuarioId?: string, user?: any) {
+    if (user?.rol === Rol.PACIENTE) {
+      throw new ForbiddenException('El paciente no tiene permiso para registrar inasistencias');
+    }
+
     const cita = await this.prisma.cita.findUnique({
       where: { id },
       include: {
@@ -676,6 +1195,12 @@ export class CitasService {
 
     if (!cita) {
       throw new NotFoundException('Cita no encontrada');
+    }
+
+    if (user?.rol === Rol.PSICOLOGO && (!user?.psicologo?.id || cita.psicologoId !== user.psicologo.id)) {
+      throw new ForbiddenException(
+        'No tiene permiso para registrar la inasistencia de una cita perteneciente a otro psicólogo',
+      );
     }
     if (cita.estado === EstadoCita.NO_ASISTIO) {
       throw new BadRequestException('La cita ya fue marcada como no asistida');
@@ -718,7 +1243,11 @@ export class CitasService {
         return tx.cita.update({
           where: { id },
           data: { estado: EstadoCita.NO_ASISTIO },
-          include: { paciente: true, psicologo: true, paquetePaciente: true },
+          include: {
+            paciente: { select: PACIENTE_CITA_SELECT },
+            psicologo: { select: PSICOLOGO_CITA_SELECT },
+            paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+          },
         });
       });
     }
@@ -726,11 +1255,19 @@ export class CitasService {
     return this.prisma.cita.update({
       where: { id },
       data: { estado: EstadoCita.NO_ASISTIO },
-      include: { paciente: true, psicologo: true, paquetePaciente: true },
+      include: {
+        paciente: { select: PACIENTE_CITA_SELECT },
+        psicologo: { select: PSICOLOGO_CITA_SELECT },
+        paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+      },
     });
   }
 
-  async revertirCita(id: string, usuarioId?: string) {
+  async revertirCita(id: string, usuarioId?: string, user?: any, ipCliente?: string) {
+    if (user && user.rol !== Rol.ADMINISTRADOR) {
+      throw new ForbiddenException('Solo el administrador puede revertir citas');
+    }
+
     const cita = await this.prisma.cita.findUnique({
       where: { id },
       include: {
@@ -789,7 +1326,11 @@ export class CitasService {
       const citaActualizada = await tx.cita.update({
         where: { id },
         data: { estado: EstadoCita.PROGRAMADA },
-        include: { paciente: true, psicologo: true, paquetePaciente: true },
+        include: {
+          paciente: { select: PACIENTE_CITA_SELECT },
+          psicologo: { select: PSICOLOGO_CITA_SELECT },
+          paquetePaciente: { select: PAQUETE_PACIENTE_CITA_SELECT },
+        },
       });
 
       if (usuarioId) {
@@ -800,6 +1341,7 @@ export class CitasService {
             entidadAfectada: 'Cita',
             entidadId: id,
             detalles: `Reversión administrativa de cita ${id}: restituida 1 sesión al paquete ${cita.paquetePacienteId}`,
+            ip: ipCliente || null,
           },
         });
       }
@@ -808,86 +1350,195 @@ export class CitasService {
     });
   }
 
-  async guardarEvolucion(citaId: string, dto: any, user?: any) {
-    const cita = await this.prisma.cita.findUnique({
-      where: { id: citaId },
-      include: { evolucionClinica: true },
-    });
-
-    if (!cita) {
-      throw new NotFoundException('Cita no encontrada');
+  async guardarEvolucion(citaId: string, dto: GuardarEvolucionDto, user?: any, ipCliente?: string) {
+    if (!user || user.rol !== Rol.PSICOLOGO) {
+      throw new ForbiddenException('Solo un psicólogo autorizado puede registrar o modificar notas clínicas');
     }
 
-    if (user && user.rol === Rol.PSICOLOGO && (!user.psicologo || cita.psicologoId !== user.psicologo.id)) {
-      throw new ForbiddenException('Solo el psicólogo tratante puede acceder a esta nota');
+    if (!dto || typeof dto !== 'object' || Array.isArray(dto)) {
+      throw new BadRequestException('Los datos de la evolución clínica no son válidos');
     }
 
-    if (cita.evolucionClinica) {
-      const evolucion = await this.prisma.evolucionClinica.update({
-        where: { id: cita.evolucionClinica.id },
-        data: {
-          motivoConsulta: dto.motivoConsulta,
-          tecnicasUtilizadas: dto.tecnicasUtilizadas,
-          observacionesConductuales: dto.observacionesConductuales,
-          notaEvolucion: dto.notaEvolucion,
-          tareasCasa: dto.tareasCasa,
-        },
+    const camposPermitidos = new Set([
+      'motivoConsulta',
+      'notaEvolucion',
+      'tecnicasUtilizadas',
+      'observacionesConductuales',
+      'tareasCasa',
+      'fechaSesion',
+    ]);
+    for (const k of Object.keys(dto)) {
+      if (!camposPermitidos.has(k)) {
+        throw new BadRequestException(`Propiedad no permitida en evolución clínica: ${k}`);
+      }
+    }
+
+    if (
+      typeof dto.motivoConsulta !== 'string' ||
+      dto.motivoConsulta.trim().length < 3 ||
+      dto.motivoConsulta.trim().length > 1000
+    ) {
+      throw new BadRequestException(
+        'El motivo de consulta es obligatorio y debe tener entre 3 y 1000 caracteres',
+      );
+    }
+
+    if (
+      typeof dto.notaEvolucion !== 'string' ||
+      dto.notaEvolucion.trim().length < 5 ||
+      dto.notaEvolucion.trim().length > 10000
+    ) {
+      throw new BadRequestException(
+        'La nota de evolución SOAP es obligatoria y debe tener entre 5 y 10000 caracteres',
+      );
+    }
+
+    const camposOpcionalesTexto: Array<keyof GuardarEvolucionDto> = [
+      'tecnicasUtilizadas',
+      'observacionesConductuales',
+      'tareasCasa',
+    ];
+    for (const campo of camposOpcionalesTexto) {
+      const valor = dto[campo];
+      if (valor !== undefined && valor !== null) {
+        if (typeof valor !== 'string' || valor.length > 2000) {
+          throw new BadRequestException(
+            `El campo ${campo} debe ser texto y no exceder los 2000 caracteres`,
+          );
+        }
+      }
+    }
+
+    let fechaSesionValidada: Date | undefined = undefined;
+    if (dto.fechaSesion !== undefined && dto.fechaSesion !== null) {
+      if (typeof dto.fechaSesion !== 'string' || dto.fechaSesion.trim().length === 0) {
+        throw new BadRequestException('La fecha de sesión debe tener un formato ISO8601 válido');
+      }
+      const fechaStr = dto.fechaSesion.trim();
+      const formatoIsoRegex =
+        /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$/;
+      const parsedMs = Date.parse(fechaStr);
+      if (!formatoIsoRegex.test(fechaStr) || Number.isNaN(parsedMs)) {
+        throw new BadRequestException('La fecha de sesión debe tener un formato ISO8601 válido');
+      }
+      fechaSesionValidada = new Date(parsedMs);
+    }
+
+    const datosLimpios: {
+      motivoConsulta: string;
+      notaEvolucion: string;
+      tecnicasUtilizadas: string | null;
+      observacionesConductuales: string | null;
+      tareasCasa: string | null;
+      fechaSesion?: Date;
+    } = {
+      motivoConsulta: dto.motivoConsulta.trim(),
+      notaEvolucion: dto.notaEvolucion.trim(),
+      tecnicasUtilizadas: dto.tecnicasUtilizadas ? dto.tecnicasUtilizadas.trim() : null,
+      observacionesConductuales: dto.observacionesConductuales
+        ? dto.observacionesConductuales.trim()
+        : null,
+      tareasCasa: dto.tareasCasa ? dto.tareasCasa.trim() : null,
+      ...(fechaSesionValidada ? { fechaSesion: fechaSesionValidada } : {}),
+    };
+
+    // Transacción atómica: garantiza que la creación/actualización de la evolución clínica
+    // y su registro en logs_auditoria se confirmen o reviertan juntos.
+    return this.prisma.$transaction(async (tx) => {
+      const cita = await tx.cita.findUnique({
+        where: { id: citaId },
+        include: { evolucionClinica: true },
       });
 
-      if (user?.id) {
-        await this.prisma.logAuditoria.create({
+      if (!cita) {
+        throw new NotFoundException('Cita no encontrada');
+      }
+
+      if (!user.psicologo?.id || cita.psicologoId !== user.psicologo.id) {
+        throw new ForbiddenException('Solo el psicólogo tratante puede acceder a esta nota');
+      }
+
+      if (cita.evolucionClinica) {
+        const evolucion = await tx.evolucionClinica.update({
+          where: { id: cita.evolucionClinica.id },
+          data: datosLimpios,
+        });
+
+        await tx.logAuditoria.create({
           data: {
             usuarioId: user.id,
             accion: 'MODIFICAR_EVOLUCION',
             entidadAfectada: 'EvolucionClinica',
             entidadId: evolucion.id,
             detalles: `Modificación de nota clínica SOAP para cita ${citaId}`,
+            ip: ipCliente || null,
           },
         });
+
+        return evolucion;
       }
 
-      return evolucion;
-    }
+      const evolucion = await tx.evolucionClinica.create({
+        data: {
+          citaId,
+          pacienteId: cita.pacienteId,
+          psicologoId: cita.psicologoId,
+          ...datosLimpios,
+        },
+      });
 
-    const evolucion = await this.prisma.evolucionClinica.create({
-      data: {
-        citaId,
-        pacienteId: cita.pacienteId,
-        psicologoId: cita.psicologoId,
-        motivoConsulta: dto.motivoConsulta,
-        tecnicasUtilizadas: dto.tecnicasUtilizadas,
-        observacionesConductuales: dto.observacionesConductuales,
-        notaEvolucion: dto.notaEvolucion,
-        tareasCasa: dto.tareasCasa,
-      },
-    });
-
-    if (user?.id) {
-      await this.prisma.logAuditoria.create({
+      await tx.logAuditoria.create({
         data: {
           usuarioId: user.id,
           accion: 'CREAR_EVOLUCION',
           entidadAfectada: 'EvolucionClinica',
           entidadId: evolucion.id,
           detalles: `Creación de nota clínica SOAP para cita ${citaId}`,
+          ip: ipCliente || null,
         },
       });
-    }
 
-    return evolucion;
+      return evolucion;
+    });
   }
 
-  async obtenerEvolucion(citaId: string, user?: any) {
+  async obtenerEvolucion(citaId: string, user?: any, ipCliente?: string) {
+    if (!user || user.rol !== Rol.PSICOLOGO) {
+      throw new ForbiddenException(
+        'Conforme a RN-26 y RN-49, el contenido clínico de las notas SOAP es confidencial y exclusivo del psicólogo tratante. El administrador solo tiene acceso a los registros de auditoría.',
+      );
+    }
+
     const cita = await this.prisma.cita.findUnique({
       where: { id: citaId },
-      include: { evolucionClinica: true },
+      select: {
+        id: true,
+        psicologoId: true,
+        pacienteId: true,
+        evolucionClinica: {
+          select: {
+            id: true,
+            citaId: true,
+            pacienteId: true,
+            psicologoId: true,
+            fechaSesion: true,
+            motivoConsulta: true,
+            tecnicasUtilizadas: true,
+            observacionesConductuales: true,
+            notaEvolucion: true,
+            tareasCasa: true,
+            creadoEn: true,
+            actualizadoEn: true,
+          },
+        },
+      },
     });
 
     if (!cita) {
       throw new NotFoundException('Cita no encontrada');
     }
 
-    if (user && user.rol === Rol.PSICOLOGO && (!user.psicologo || cita.psicologoId !== user.psicologo.id)) {
+    if (!user.psicologo?.id || cita.psicologoId !== user.psicologo.id) {
       throw new ForbiddenException('Solo el psicólogo tratante puede acceder a esta nota');
     }
 
@@ -899,11 +1550,67 @@ export class CitasService {
           entidadAfectada: 'EvolucionClinica',
           entidadId: cita.evolucionClinica.id,
           detalles: `Lectura de nota clínica SOAP para cita ${citaId}`,
+          ip: ipCliente || null,
         },
       });
     }
 
     return cita.evolucionClinica;
+  }
+
+  async listarLogsAuditoria(filtros: FiltrosAuditoriaDto = {}, user?: any) {
+    if (!user || user.rol !== Rol.ADMINISTRADOR) {
+      throw new ForbiddenException('Solo el administrador tiene permiso para consultar los registros de auditoría');
+    }
+
+    const whereClause: any = {};
+
+    if (filtros.accion && filtros.accion.trim()) {
+      whereClause.accion = filtros.accion.trim();
+    }
+
+    if (filtros.usuarioId && filtros.usuarioId.trim()) {
+      whereClause.usuarioId = filtros.usuarioId.trim();
+    }
+
+    if (filtros.entidadAfectada && filtros.entidadAfectada.trim()) {
+      whereClause.entidadAfectada = filtros.entidadAfectada.trim();
+    }
+
+    if ((filtros.fechaDesde && filtros.fechaDesde.trim()) || (filtros.fechaHasta && filtros.fechaHasta.trim())) {
+      whereClause.fecha = {};
+      if (filtros.fechaDesde && filtros.fechaDesde.trim()) {
+        const base = filtros.fechaDesde.trim().split('T')[0];
+        whereClause.fecha.gte = new Date(`${base}T00:00:00.000-05:00`);
+      }
+      if (filtros.fechaHasta && filtros.fechaHasta.trim()) {
+        const base = filtros.fechaHasta.trim().split('T')[0];
+        whereClause.fecha.lte = new Date(`${base}T23:59:59.999-05:00`);
+      }
+    }
+
+    return this.prisma.logAuditoria.findMany({
+      where: whereClause,
+      select: {
+        id: true,
+        usuarioId: true,
+        accion: true,
+        entidadAfectada: true,
+        entidadId: true,
+        detalles: true,
+        ip: true,
+        fecha: true,
+        usuario: {
+          select: {
+            id: true,
+            correo: true,
+            rol: true,
+          },
+        },
+      },
+      orderBy: { fecha: 'desc' },
+      take: 250,
+    });
   }
 
   private parsearFechaLima(fechaStr: string): Date {
@@ -933,8 +1640,12 @@ export class CitasService {
     return `${hh === '24' ? '00' : hh}:${mm}`;
   }
 
-  private async validarHorarioYCruces(params: ValidarHorarioYCrucesParams) {
+  private async validarHorarioYCruces(
+    params: ValidarHorarioYCrucesParams,
+    clientePrisma: any = this.prisma,
+  ) {
     const { psicologoId, pacienteId, fechaHoraInicio: inicio, fechaHoraFin: fin, citaIdExcluir } = params;
+    const db = clientePrisma || this.prisma;
 
     // Convertir a zona horaria de Lima para todas las validaciones
     const fechaLima = new Date(inicio.toLocaleString('en-US', { timeZone: 'America/Lima' }));
@@ -948,7 +1659,7 @@ export class CitasService {
     const year = fechaLima.getFullYear();
     const month = String(fechaLima.getMonth() + 1).padStart(2, '0');
     const day = String(fechaLima.getDate()).padStart(2, '0');
-    const feriado = await this.prisma.feriado.findFirst({
+    const feriado = await db.feriado.findFirst({
       where: {
         activo: true,
         fecha: new Date(`${year}-${month}-${day}T05:00:00.000Z`),
@@ -971,7 +1682,7 @@ export class CitasService {
     };
     const diaSemana = diaSemanaMap[fechaLima.getDay()];
 
-    const configHorario = await this.prisma.configuracionHorario.findUnique({
+    const configHorario = await db.configuracionHorario.findUnique({
       where: { diaSemana },
     });
 
@@ -1010,7 +1721,7 @@ export class CitasService {
     }
 
     // 5. VALIDACIÓN DE DISPONIBILIDAD DEL PSICÓLOGO (RN-12)
-    const disponibilidad = await this.prisma.disponibilidadPsicologo.findFirst({
+    const disponibilidad = await db.disponibilidadPsicologo.findFirst({
       where: {
         psicologoId,
         diaSemana,
@@ -1032,7 +1743,7 @@ export class CitasService {
     }
 
     // 6. VALIDACIÓN DE CRUCE CON EL PSICÓLOGO (RN-11)
-    const crucePsicologo = await this.prisma.cita.findFirst({
+    const crucePsicologo = await db.cita.findFirst({
       where: {
         id: citaIdExcluir ? { not: citaIdExcluir } : undefined,
         psicologoId,
@@ -1048,8 +1759,8 @@ export class CitasService {
       throw new BadRequestException('El psicólogo ya tiene una cita en ese horario');
     }
 
-    // 7. VALIDACIÓN DE CRUCE CON EL PACIENTE
-    const crucePaciente = await this.prisma.cita.findFirst({
+    // 7. VALIDACIÓN DE CRUCE CON EL PACIENTE (RN-11 / Integridad por paciente)
+    const crucePaciente = await db.cita.findFirst({
       where: {
         id: citaIdExcluir ? { not: citaIdExcluir } : undefined,
         pacienteId,

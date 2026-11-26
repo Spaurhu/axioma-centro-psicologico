@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Lock, Mail, AlertCircle, Shield, UserCheck, User, Sparkles, Award } from 'lucide-react';
+import { Lock, Mail, AlertCircle, Shield, UserCheck, User, Sparkles, Award, Eye, EyeOff } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { AuthShell } from '@/components/auth-shell';
 import { btnPrimary, tamLg, card, label, inputIcono, foco } from '@/lib/ui';
@@ -19,6 +19,7 @@ export default function PaginaLogin() {
   const router = useRouter();
   const [correo, setCorreo] = useState('');
   const [contrasena, setContrasena] = useState('');
+  const [mostrarContrasena, setMostrarContrasena] = useState(false);
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState('');
 
@@ -37,6 +38,11 @@ export default function PaginaLogin() {
       localStorage.setItem('axioma_token', data.token);
       localStorage.setItem('axioma_usuario', JSON.stringify(data.usuario));
 
+      const confirmarCitaParam =
+        typeof window !== 'undefined'
+          ? new URLSearchParams(window.location.search).get('confirmarCita')
+          : null;
+
       // Redirección profesional por rol (Fase 6)
       switch (data.usuario.rol) {
         case 'ADMINISTRADOR':
@@ -50,7 +56,7 @@ export default function PaginaLogin() {
           break;
         case 'PACIENTE':
         default:
-          router.push('/paciente');
+          router.push(confirmarCitaParam ? `/paciente?confirmarCita=${encodeURIComponent(confirmarCitaParam)}` : '/paciente');
           break;
       }
     } catch (err: any) {
@@ -124,14 +130,22 @@ export default function PaginaLogin() {
               <Lock className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-axiomaText-soft" />
               <input
                 id="contrasena"
-                type="password"
+                type={mostrarContrasena ? 'text' : 'password'}
                 required
                 autoComplete="current-password"
                 value={contrasena}
                 onChange={(e) => setContrasena(e.target.value)}
                 placeholder="••••••••"
-                className={inputIcono}
+                className={`${inputIcono} pr-10`}
               />
+              <button
+                type="button"
+                onClick={() => setMostrarContrasena((v) => !v)}
+                aria-label="Mostrar u ocultar contraseña"
+                className="absolute inset-y-0 right-0 flex items-center pr-3 text-axiomaText-soft transition-colors hover:text-axiomaText-ink"
+              >
+                {mostrarContrasena ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
             </div>
           </div>
 
@@ -154,7 +168,7 @@ export default function PaginaLogin() {
                 type="button"
                 disabled={cargando}
                 onClick={() => seleccionarDemo(c, clave)}
-                className={`flex flex-col items-center justify-center rounded-card-sm border border-axioma-200/70 p-3 text-center transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${fondo} ${foco}`}
+                className={`flex flex-col items-center justify-center rounded-card-sm border border-axioma-200/70 p-3 text-center transition-[background-color,border-color,transform] duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 ${fondo} ${foco}`}
               >
                 <Icono className="mb-1 h-4 w-4 text-axioma-700" />
                 <span className="text-sm font-semibold text-axiomaText-ink">{rol}</span>

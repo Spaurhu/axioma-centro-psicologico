@@ -90,7 +90,7 @@ export function VisualIA() {
           <span className={`w-11 ${n.activo ? 'text-white' : 'text-axioma-200'}`}>{n.nombre}</span>
           <span className="h-2 flex-1 overflow-hidden rounded-full bg-white/10">
             <span
-              className={`block h-full rounded-full transition-all duration-700 ${n.ancho} ${n.activo ? 'bg-white' : 'bg-white/30'}`}
+              className={`block h-full rounded-full transition-[width] duration-700 ${n.ancho} ${n.activo ? 'bg-white' : 'bg-white/30'}`}
             />
           </span>
         </div>

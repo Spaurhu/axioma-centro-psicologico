@@ -12,6 +12,7 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/src/main",
+    "test": "ts-node test/fase5a-privacidad-jwt.spec.ts && ts-node test/fase7-pagos-individuales.spec.ts && ts-node test/fase7-ml-entrenamiento.spec.ts && ts-node test/fase7-concurrencia-paciente.spec.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:seed": "ts-node prisma/seed.ts"

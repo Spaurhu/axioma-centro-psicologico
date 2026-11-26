@@ -271,6 +271,8 @@ model Pago {
   id                String           @id @default(uuid())
   paquetePacienteId String?          @map("paquete_paciente_id")
   paquetePaciente   PaquetePaciente? @relation(fields: [paquetePacienteId], references: [id], onDelete: Cascade)
+  citaId            String?          @unique @map("cita_id")
+  cita              Cita?            @relation(fields: [citaId], references: [id], onDelete: Restrict)
   monto             Decimal          @db.Decimal(10, 2)
   metodoPago        String           @map("metodo_pago") @db.VarChar(50) // Efectivo, Yape, Transferencia, Tarjeta
   usuarioId         String?          @map("usuario_id")
@@ -279,6 +281,7 @@ model Pago {
   notas             String?          @db.Text
 
   @@index([paquetePacienteId])
+  @@index([citaId])
   @@index([usuarioId])
   @@map("pagos")
 }
@@ -337,6 +340,7 @@ model Cita {
   evolucionClinica          EvolucionClinica?
   evaluacionClinicaInicial  HistoriaClinicaEvaluacion?
   movimientosSesion         MovimientoSesion[]
+  pago                      Pago?
 
   @@index([psicologoId, fechaHoraInicio])
   @@index([pacienteId])

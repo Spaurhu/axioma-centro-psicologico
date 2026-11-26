@@ -1,15 +1,102 @@
 {
-  "intercepto": -1.85,
-  "peso_dias_anticipacion": 0.078,
-  "peso_tiene_paquete": -1.55,
-  "peso_inasistencias_previas": 0.92,
-  "peso_citas_previas": -0.18,
-  "peso_lunes": 0.32,
-  "peso_turno_noche": 0.41,
+  "intercepto": -1.9402,
+  "peso_dias_anticipacion": 0.081633,
+  "peso_tiene_paquete": -1.352504,
+  "peso_inasistencias_previas": 0.99951,
+  "peso_citas_previas": -0.243695,
+  "peso_lunes": -0.300581,
+  "peso_turno_noche": 0.764457,
+  "entrenamiento": {
+    "algoritmo": "Regresion Logistica Binaria con Regularizacion L2 (Newton-Raphson / IRLS)",
+    "semilla_reproducible": 42,
+    "lambda_l2_seleccionado": 0.25,
+    "iteraciones_convergencia": 7,
+    "convergio": true,
+    "loss_inicial_train": 0.693147,
+    "loss_final_train": 0.348222,
+    "norma_gradiente_final": 0.0
+  },
+  "transparencia_dataset": {
+    "origen_datos": "CORPUS_ACADEMICO_SIMULADO",
+    "es_simulacion": true,
+    "citas_reales_cerradas_en_bd": 11,
+    "umbral_minimo_entrenamiento_real": 100,
+    "total_muestras_corpus": 1500,
+    "nota": "La base de datos operativa local cuenta actualmente con 11 citas históricas cerradas (10 ATENDIDA y 1 NO_ASISTIO), cifra inferior al umbral estadístico mínimo (N >= 100) para estimar una regresión logística de 6 predictores sin sobreajuste. Por honestidad académica, el modelo se entrena matemáticamente sobre un corpus académico simulado reproducible (N = 1500, seed = 42) sin presentar estas métricas como resultados clínicos de pacientes reales."
+  },
+  "particiones": {
+    "proporcion": "70% Entrenamiento / 15% Validacion / 15% Prueba",
+    "fuga_de_datos_verificada": false,
+    "entrenamiento": {
+      "muestras": 1050,
+      "positivos_no_show": 160,
+      "negativos_asistencia": 890,
+      "tasa_inasistencia": 0.1524,
+      "accuracy": 0.8657,
+      "precision_positiva": 0.6939,
+      "recall_sensibilidad": 0.2125,
+      "f1_score": 0.3254,
+      "roc_auc": 0.7861,
+      "brier_score": 0.1035,
+      "log_loss": 0.3478,
+      "matriz_confusion": {
+        "tp": 34,
+        "tn": 875,
+        "fp": 15,
+        "fn": 126
+      }
+    },
+    "validacion": {
+      "muestras": 225,
+      "positivos_no_show": 34,
+      "negativos_asistencia": 191,
+      "tasa_inasistencia": 0.1511,
+      "accuracy": 0.8356,
+      "precision_positiva": 0.2,
+      "recall_sensibilidad": 0.0294,
+      "f1_score": 0.0513,
+      "roc_auc": 0.7873,
+      "brier_score": 0.1114,
+      "log_loss": 0.361,
+      "matriz_confusion": {
+        "tp": 1,
+        "tn": 187,
+        "fp": 4,
+        "fn": 33
+      }
+    },
+    "prueba_test": {
+      "muestras": 225,
+      "positivos_no_show": 34,
+      "negativos_asistencia": 191,
+      "tasa_inasistencia": 0.1511,
+      "accuracy": 0.8667,
+      "precision_positiva": 0.75,
+      "recall_sensibilidad": 0.1765,
+      "f1_score": 0.2857,
+      "roc_auc": 0.7967,
+      "brier_score": 0.1036,
+      "log_loss": 0.3423,
+      "matriz_confusion": {
+        "tp": 6,
+        "tn": 189,
+        "fp": 2,
+        "fn": 28
+      }
+    }
+  },
   "metricas": {
-    "muestras_evaluadas": 1500,
-    "tasa_inasistencia_global": "16.2%",
-    "exactitud_estimada": "84.6%",
-    "area_roc_auc": "0.87"
+    "origen_metricas": "PARTICION_PRUEBA_TEST_15_PCT (CORPUS_ACADEMICO_SIMULADO)",
+    "muestras_totales_corpus": 1500,
+    "muestras_evaluadas_test": 225,
+    "tasa_inasistencia_global": "15.2%",
+    "exactitud_test": 0.8667,
+    "exactitud_estimada": "86.7%",
+    "roc_auc_test": 0.7967,
+    "area_roc_auc": "0.7967",
+    "precision_positiva_test": 0.75,
+    "recall_sensibilidad_test": 0.1765,
+    "f1_score_test": 0.2857,
+    "brier_score_test": 0.1036
   }
 }

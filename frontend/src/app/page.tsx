@@ -1232,7 +1232,7 @@ export default function PaginaPrincipal() {
                       target="_blank"
                       rel="noopener noreferrer"
                       aria-label={etiqueta}
-                      className="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/5 text-axioma-200 transition-all duration-300 hover:-translate-y-0.5 hover:border-axioma-400 hover:bg-axioma-600 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                      className="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-white/5 text-axioma-200 transition-[transform,background-color,border-color,color] duration-200 ease-out hover:-translate-y-0.5 hover:border-axioma-400 hover:bg-axioma-600 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                     >
                       <Icono className="h-4 w-4" />
                     </a>

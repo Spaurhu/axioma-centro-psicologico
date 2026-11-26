@@ -4,6 +4,22 @@ import { CrearPaqueteDto } from './dto/crear-paquete.dto';
 import { AsignarPaqueteDto } from './dto/asignar-paquete.dto';
 import { EstadoPaquete, TipoMovimientoSesion } from '@prisma/client';
 
+const PACIENTE_PAQUETE_SELECT = {
+  id: true,
+  dni: true,
+  nombres: true,
+  apellidos: true,
+  telefono: true,
+  correo: true,
+  fechaNacimiento: true,
+  genero: true,
+  direccion: true,
+  nombreApoderado: true,
+  dniApoderado: true,
+  telefonoApoderado: true,
+  estaActivo: true,
+} as const;
+
 @Injectable()
 export class PaquetesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -61,7 +77,7 @@ export class PaquetesService {
       },
       include: {
         paquete: true,
-        paciente: true,
+        paciente: { select: PACIENTE_PAQUETE_SELECT },
       },
     });
   }
@@ -75,7 +91,10 @@ export class PaquetesService {
   ) {
     const paquetePaciente = await this.prisma.paquetePaciente.findUnique({
       where: { id: paquetePacienteId },
-      include: { paquete: true, paciente: true },
+      include: {
+        paquete: true,
+        paciente: { select: PACIENTE_PAQUETE_SELECT },
+      },
     });
 
     if (!paquetePaciente) {
@@ -116,10 +135,23 @@ export class PaquetesService {
         },
       });
 
-      // 2. Obtener PaquetePaciente actualizado con relaciones
+      // 2. Obtener PaquetePaciente actualizado con relaciones seguras (sin usuarioId interno)
       const paqueteActualizado = await tx.paquetePaciente.findUnique({
         where: { id: paquetePacienteId },
-        include: { paquete: true, paciente: true, pagos: true },
+        include: {
+          paquete: true,
+          paciente: { select: PACIENTE_PAQUETE_SELECT },
+          pagos: {
+            select: {
+              id: true,
+              paquetePacienteId: true,
+              monto: true,
+              metodoPago: true,
+              fechaPago: true,
+              notas: true,
+            },
+          },
+        },
       });
 
       // 3. Crear MovimientoSesion tipo COMPRA con la cantidad de sesiones

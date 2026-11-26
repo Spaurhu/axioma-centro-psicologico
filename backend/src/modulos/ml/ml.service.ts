@@ -27,53 +27,65 @@ export class MlService {
     this.cargarCoeficientes();
   }
 
+  private resolverRutaCoeficientes(): string | null {
+    const rutasCandidatas = [
+      path.resolve(process.cwd(), '../ml/modelo_coeficientes.json'),
+      path.resolve(process.cwd(), 'ml/modelo_coeficientes.json'),
+      path.resolve(__dirname, '../../../../ml/modelo_coeficientes.json'),
+      path.resolve(__dirname, '../../../../../ml/modelo_coeficientes.json'),
+    ];
+    for (const r of rutasCandidatas) {
+      if (fs.existsSync(r)) {
+        return r;
+      }
+    }
+    return null;
+  }
+
   private cargarCoeficientes() {
     try {
-      const ruta = path.resolve(process.cwd(), '../ml/modelo_coeficientes.json');
-      if (fs.existsSync(ruta)) {
+      const ruta = this.resolverRutaCoeficientes();
+      if (ruta) {
         this.coeficientes = JSON.parse(fs.readFileSync(ruta, 'utf-8'));
-      } else {
-        // Coeficientes predeterminados por si no encuentra el archivo
-        this.coeficientes = {
-          intercepto: -1.85,
-          peso_dias_anticipacion: 0.078,
-          peso_tiene_paquete: -1.55,
-          peso_inasistencias_previas: 0.92,
-          peso_citas_previas: -0.18,
-          peso_lunes: 0.32,
-          peso_turno_noche: 0.41,
-        };
+        return;
       }
-    } catch (e) {
-      this.coeficientes = {
-        intercepto: -1.85,
-        peso_dias_anticipacion: 0.078,
-        peso_tiene_paquete: -1.55,
-        peso_inasistencias_previas: 0.92,
-        peso_citas_previas: -0.18,
-        peso_lunes: 0.32,
-        peso_turno_noche: 0.41,
-      };
-    }
+    } catch {}
+
+    // Coeficientes sincronizados exactamente con ml/modelo_coeficientes.json (seed = 42, lambda_l2 = 0.25)
+    this.coeficientes = {
+      intercepto: -1.9402,
+      peso_dias_anticipacion: 0.081633,
+      peso_tiene_paquete: -1.352504,
+      peso_inasistencias_previas: 0.99951,
+      peso_citas_previas: -0.243695,
+      peso_lunes: -0.300581,
+      peso_turno_noche: 0.764457,
+    };
+  }
+
+  obtenerMetadatosModelo() {
+    this.cargarCoeficientes();
+    return this.coeficientes;
   }
 
   predecirInasistencia(params: ParametrosPrediccion): ResultadoPrediccion {
     const c = this.coeficientes;
-    let z = c.intercepto;
+    let z = Number(c.intercepto);
 
-    z += params.diasAnticipacion * c.peso_dias_anticipacion;
-    z += (params.tienePaquete ? 1 : 0) * c.peso_tiene_paquete;
-    z += params.inasistenciasPrevias * c.peso_inasistencias_previas;
-    z += Math.min(params.citasPrevias, 5) * c.peso_citas_previas;
+    z += Number(params.diasAnticipacion) * Number(c.peso_dias_anticipacion);
+    z += (params.tienePaquete ? 1 : 0) * Number(c.peso_tiene_paquete);
+    z += Number(params.inasistenciasPrevias) * Number(c.peso_inasistencias_previas);
+    z += Math.min(Number(params.citasPrevias), 5) * Number(c.peso_citas_previas);
 
     if (params.diaSemana === 0) {
-      z += c.peso_lunes;
+      z += Number(c.peso_lunes);
     }
     if (params.turno === 2) {
-      z += c.peso_turno_noche;
+      z += Number(c.peso_turno_noche);
     }
 
-    const prob = 1 / (1 + Math.exp(-z));
+    const zAcotado = Math.max(-35, Math.min(35, z));
+    const prob = 1 / (1 + Math.exp(-zAcotado));
     const probabilidadRedondeada = Math.round(prob * 10000) / 10000;
 
     let nivelRiesgo: NivelRiesgo = NivelRiesgo.BAJO;
@@ -97,6 +109,8 @@ export class MlService {
   }
 
   async obtenerResumenPredicciones(user?: any, psicologoIdQuery?: string) {
+    this.cargarCoeficientes();
+
     const where: any = {
       estado: { not: EstadoCita.CANCELADA },
     };
@@ -129,9 +143,25 @@ export class MlService {
       else bajo++;
     }
 
+    const metricasExportadas = this.coeficientes?.metricas || {};
+    const transparencia = this.coeficientes?.transparencia_dataset || {};
+    const particiones = this.coeficientes?.particiones || {};
+
+    const exactitudTest = Number(metricasExportadas.exactitud_test ?? 0);
+    const rocAucTest = Number(metricasExportadas.roc_auc_test ?? 0);
+
     return {
-      precision: 0.846,
-      rocAuc: 0.87,
+      precision: exactitudTest,
+      rocAuc: rocAucTest,
+      origenDatos: transparencia.origen_datos || 'CORPUS_ACADEMICO_SIMULADO',
+      esSimulacion: Boolean(transparencia.es_simulacion ?? true),
+      notaTransparencia: transparencia.nota || null,
+      particiones: {
+        entrenamiento: particiones?.entrenamiento?.muestras ?? 0,
+        validacion: particiones?.validacion?.muestras ?? 0,
+        prueba: particiones?.prueba_test?.muestras ?? 0,
+      },
+      metricasTest: metricasExportadas,
       distribucionRiesgo: { bajo, medio, alto },
       totalCitas: citas.length,
     };
